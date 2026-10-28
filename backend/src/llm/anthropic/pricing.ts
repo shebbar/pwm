@@ -17,6 +17,13 @@
 const MODEL_USD_PER_TOKEN: Record<string, { input: number; output: number }> = {
   "claude-haiku-4-5-20251001": { input: 1.0 / 1_000_000, output: 5.0 / 1_000_000 },
   "claude-sonnet-5": { input: 3.0 / 1_000_000, output: 15.0 / 1_000_000 },
+  // Haiku 5.5's published rate is tiered: this (lowest) tier applies up to
+  // 100K tokens, rising 5x above that. A single call in this app -- small
+  // conversation history, a handful of tool schemas -- is nowhere near
+  // that threshold (real test calls during wiring used ~500-1500 input
+  // tokens), so the base tier is the realistic number here, not a
+  // generically "correct" one. Revisit if that stops being true.
+  "claude-haiku-5-5": { input: 0.1 / 1_000_000, output: 0.5 / 1_000_000 },
 };
 
 export function estimateCostUsd(

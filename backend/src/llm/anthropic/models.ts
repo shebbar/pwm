@@ -14,6 +14,13 @@
 const MODEL_MAX_TOKENS: Record<string, number> = {
   "claude-haiku-4-5-20251001": 1024,
   "claude-sonnet-5": 4096,
+  // Haiku 5.5 (released 2026-10-07) defaults to adaptive thinking on, same
+  // risk class as the Sonnet bug above -- tested with a real tool-call
+  // round trip (system prompt + tools + a what-if question, then a real
+  // tool_result) rather than assumed from the 4.5 value: the second turn
+  // used 290/1024 tokens (183 of them thinking) and still produced
+  // non-empty final text, comfortable headroom, no truncation.
+  "claude-haiku-5-5": 1024,
 };
 
 export function getMaxTokensForModel(modelId: string): number {
