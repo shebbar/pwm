@@ -1,4 +1,7 @@
 import { AdminForm } from "./AdminForm";
+import { BanksSection } from "./BanksSection";
+import { DataSourcesSection } from "./DataSourcesSection";
+import { InvestorProfilesSection } from "./InvestorProfilesSection";
 
 export default function AdminPage() {
   return (
@@ -13,6 +16,14 @@ export default function AdminPage() {
       </p>
       <div className="mt-8">
         <AdminForm />
+      </div>
+      {/* MF screener (design_considerations.txt, git-ignored) -- F1 data
+          sources + F5.1 investor profiles. Separate components, not folded
+          into AdminForm.tsx, which is already large. */}
+      <div className="mt-8 space-y-8">
+        <DataSourcesSection />
+        <BanksSection />
+        <InvestorProfilesSection />
       </div>
     </main>
   );

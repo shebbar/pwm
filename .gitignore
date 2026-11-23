@@ -10,3 +10,4 @@ out/
 .claude/launch.json
 .codegraph/
 backend/evals/results/
+design_considerations.txt

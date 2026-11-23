@@ -7,14 +7,23 @@ import { ACTIONS_AUTH_TOKEN } from "../config.js";
 import {
   activateCriticLlmModel,
   activateLlmModel,
+  addBanks,
+  addFdRate,
+  addInvestorProfile,
   addLlmModel,
   approvePendingAction,
   filterLumps,
   getAgentRun,
   getAgentRunStats,
+  getFdDataSource,
+  getMfDataSource,
   linkPendingActionsToRun,
   listAgentRuns,
+  listBanks,
+  listBanksForProfile,
   listCritiquesForRun,
+  listFdRates,
+  listInvestorProfiles,
   listLlmModels,
   listPendingActions,
   loadFlows,
@@ -23,8 +32,19 @@ import {
   loadLumpSumOutgoes,
   loadSettings,
   loadSwpPlans,
+  refreshFdDataSource,
+  refreshMfDataSource,
   rejectPendingAction,
+  removeBank,
+  removeFdRate,
+  removeInvestorProfile,
   removeLlmModel,
+  setBanksForProfile,
+  updateBank,
+  updateFdDataSourceUri,
+  updateFdRate,
+  updateMfDataSourceUri,
+  type BankType,
   type PendingActionStatus,
 } from "../data.js";
 import { pool } from "../db.js";
@@ -443,6 +463,266 @@ apiRouter.delete("/llm-models/:id", async (req, res) => {
     res.json({ ok: true });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to delete model" });
+  }
+});
+
+// --- MF screener (design_considerations.txt, git-ignored) -- F1 data sources ---
+
+const bankTypeSchema = z.enum(["bank", "nbfc"]);
+
+const addBanksSchema = z.object({
+  // Comma-separated single input in the UI, split into an array before
+  // this validates -- see F1.2's "accepts single name or comma separated
+  // names".
+  names: z.array(z.string().trim().min(1)).min(1),
+  type: bankTypeSchema,
+});
+
+const updateBankSchema = z.object({
+  name: z.string().trim().min(1),
+  type: bankTypeSchema,
+});
+
+const fdRateSchema = z.object({
+  tenure_months: z.number().int().positive(),
+  rate_pct: z.number().finite(),
+});
+
+const addFdRateSchema = fdRateSchema.extend({
+  bank_id: z.number().int().positive(),
+});
+
+const dataSourceUriSchema = z.object({
+  source_uri: z.string().trim().min(1),
+});
+
+apiRouter.get("/banks", async (_req, res, next) => {
+  try {
+    res.json({ banks: await listBanks() });
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.post("/banks", async (req, res, next) => {
+  const parsed = addBanksSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await addBanks(parsed.data.names, parsed.data.type);
+    res.json({ ok: true });
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.put("/banks/:id", async (req, res) => {
+  const parsed = updateBankSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await updateBank(Number(req.params.id), parsed.data.name, parsed.data.type as BankType);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update bank" });
+  }
+});
+
+apiRouter.delete("/banks/:id", async (req, res) => {
+  try {
+    await removeBank(Number(req.params.id));
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to delete bank" });
+  }
+});
+
+apiRouter.get("/fd-rates", async (_req, res, next) => {
+  try {
+    res.json({ rates: await listFdRates() });
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.post("/fd-rates", async (req, res) => {
+  const parsed = addFdRateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await addFdRate(parsed.data.bank_id, parsed.data.tenure_months, parsed.data.rate_pct);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to add FD rate" });
+  }
+});
+
+apiRouter.put("/fd-rates/:id", async (req, res) => {
+  const parsed = fdRateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await updateFdRate(Number(req.params.id), parsed.data.tenure_months, parsed.data.rate_pct);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update FD rate" });
+  }
+});
+
+apiRouter.delete("/fd-rates/:id", async (req, res) => {
+  try {
+    await removeFdRate(Number(req.params.id));
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to delete FD rate" });
+  }
+});
+
+apiRouter.get("/data-sources/fd", async (_req, res, next) => {
+  try {
+    res.json(await getFdDataSource());
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.put("/data-sources/fd", async (req, res) => {
+  const parsed = dataSourceUriSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await updateFdDataSourceUri(parsed.data.source_uri);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update FD source" });
+  }
+});
+
+// Stub -- no scraper exists yet, this just stamps last_refreshed_date to
+// now. A real scraper would call this (or its own update) after actually
+// pulling fresh rates, not before.
+apiRouter.post("/data-sources/fd/refresh", async (_req, res, next) => {
+  try {
+    await refreshFdDataSource();
+    res.json(await getFdDataSource());
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.get("/data-sources/mf", async (_req, res, next) => {
+  try {
+    res.json(await getMfDataSource());
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.put("/data-sources/mf", async (req, res) => {
+  const parsed = dataSourceUriSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await updateMfDataSourceUri(parsed.data.source_uri);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update MF source" });
+  }
+});
+
+apiRouter.post("/data-sources/mf/refresh", async (_req, res, next) => {
+  try {
+    await refreshMfDataSource();
+    res.json(await getMfDataSource());
+  } catch (e) {
+    next(e);
+  }
+});
+
+// --- MF screener -- F5.1 investor profiles ---
+
+const addInvestorProfileSchema = z.object({
+  name: z.string().trim().min(1),
+});
+
+const setProfileBanksSchema = z.object({
+  preferred_bank_id: z.number().int().positive().nullable(),
+  additional_bank_ids: z.array(z.number().int().positive()),
+});
+
+apiRouter.get("/investor-profiles", async (_req, res, next) => {
+  try {
+    res.json({ profiles: await listInvestorProfiles() });
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.post("/investor-profiles", async (req, res) => {
+  const parsed = addInvestorProfileSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await addInvestorProfile(parsed.data.name);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to add profile" });
+  }
+});
+
+apiRouter.delete("/investor-profiles/:id", async (req, res) => {
+  try {
+    await removeInvestorProfile(Number(req.params.id));
+    res.json({ ok: true });
+  } catch (e) {
+    res
+      .status(400)
+      .json({ error: e instanceof Error ? e.message : "Failed to delete investor profile" });
+  }
+});
+
+apiRouter.get("/investor-profiles/:id/banks", async (req, res, next) => {
+  try {
+    res.json({ banks: await listBanksForProfile(Number(req.params.id)) });
+  } catch (e) {
+    next(e);
+  }
+});
+
+// Replaces the whole bank list for this profile in one call -- see
+// setBanksForProfile (data.ts) for why this is "set everything" rather
+// than incremental add/remove.
+apiRouter.put("/investor-profiles/:id/banks", async (req, res) => {
+  const parsed = setProfileBanksSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await setBanksForProfile(
+      Number(req.params.id),
+      parsed.data.preferred_bank_id,
+      parsed.data.additional_bank_ids
+    );
+    res.json({ ok: true });
+  } catch (e) {
+    res
+      .status(400)
+      .json({ error: e instanceof Error ? e.message : "Failed to update profile banks" });
   }
 });
 

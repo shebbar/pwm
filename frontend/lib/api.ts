@@ -437,6 +437,253 @@ export async function fetchAgentRunStats(): Promise<AgentRunStats> {
   return res.json();
 }
 
+// --- MF screener (design_considerations.txt, git-ignored) -- F1 data sources ---
+
+export type BankType = "bank" | "nbfc";
+
+export type Bank = {
+  id: number;
+  name: string;
+  type: BankType;
+  created_at: string;
+};
+
+export async function fetchBanks(): Promise<Bank[]> {
+  const res = await fetch(`${apiBase()}/api/banks`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  const data = (await res.json()) as { banks: Bank[] };
+  return data.banks;
+}
+
+/** names: comma-separated input from the UI, split into an array here. */
+export async function addBanks(names: string, type: BankType): Promise<void> {
+  const nameList = names
+    .split(",")
+    .map((n) => n.trim())
+    .filter((n) => n.length > 0);
+  const res = await fetch(`${apiBase()}/api/banks`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ names: nameList, type }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(typeof err?.error === "string" ? err.error : `Add bank failed (${res.status})`);
+  }
+}
+
+export async function updateBank(id: number, name: string, type: BankType): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/banks/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, type }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof err?.error === "string" ? err.error : `Update bank failed (${res.status})`
+    );
+  }
+}
+
+export async function removeBank(id: number): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/banks/${id}`, { method: "DELETE" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof err?.error === "string" ? err.error : `Delete bank failed (${res.status})`
+    );
+  }
+}
+
+export type FdRate = {
+  id: number;
+  bank_id: number;
+  bank_name: string;
+  bank_type: BankType;
+  tenure_months: number;
+  rate_pct: string;
+};
+
+export async function fetchFdRates(): Promise<FdRate[]> {
+  const res = await fetch(`${apiBase()}/api/fd-rates`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  const data = (await res.json()) as { rates: FdRate[] };
+  return data.rates;
+}
+
+export async function addFdRate(
+  bankId: number,
+  tenureMonths: number,
+  ratePct: number
+): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/fd-rates`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ bank_id: bankId, tenure_months: tenureMonths, rate_pct: ratePct }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof err?.error === "string" ? err.error : `Add FD rate failed (${res.status})`
+    );
+  }
+}
+
+export async function updateFdRate(
+  id: number,
+  tenureMonths: number,
+  ratePct: number
+): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/fd-rates/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tenure_months: tenureMonths, rate_pct: ratePct }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof err?.error === "string" ? err.error : `Update FD rate failed (${res.status})`
+    );
+  }
+}
+
+export async function removeFdRate(id: number): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/fd-rates/${id}`, { method: "DELETE" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof err?.error === "string" ? err.error : `Delete FD rate failed (${res.status})`
+    );
+  }
+}
+
+export type DataSource = {
+  id: number;
+  source_uri: string | null;
+  last_refreshed_date: string | null;
+};
+
+export async function fetchFdDataSource(): Promise<DataSource> {
+  const res = await fetch(`${apiBase()}/api/data-sources/fd`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  return res.json();
+}
+
+export async function updateFdDataSourceUri(sourceUri: string): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/data-sources/fd`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source_uri: sourceUri }),
+  });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+}
+
+/** No scraper exists yet -- this stamps last_refreshed_date to now, it
+ *  doesn't actually pull fresh rates. */
+export async function refreshFdDataSource(): Promise<DataSource> {
+  const res = await fetch(`${apiBase()}/api/data-sources/fd/refresh`, { method: "POST" });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  return res.json();
+}
+
+export async function fetchMfDataSource(): Promise<DataSource> {
+  const res = await fetch(`${apiBase()}/api/data-sources/mf`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  return res.json();
+}
+
+export async function updateMfDataSourceUri(sourceUri: string): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/data-sources/mf`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source_uri: sourceUri }),
+  });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+}
+
+export async function refreshMfDataSource(): Promise<DataSource> {
+  const res = await fetch(`${apiBase()}/api/data-sources/mf/refresh`, { method: "POST" });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  return res.json();
+}
+
+// --- MF screener -- F5.1 investor profiles ---
+
+export type InvestorProfile = {
+  id: number;
+  name: string;
+  created_at: string;
+};
+
+export async function fetchInvestorProfiles(): Promise<InvestorProfile[]> {
+  const res = await fetch(`${apiBase()}/api/investor-profiles`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  const data = (await res.json()) as { profiles: InvestorProfile[] };
+  return data.profiles;
+}
+
+export async function addInvestorProfile(name: string): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/investor-profiles`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof err?.error === "string" ? err.error : `Add profile failed (${res.status})`
+    );
+  }
+}
+
+export async function removeInvestorProfile(id: number): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/investor-profiles/${id}`, { method: "DELETE" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof err?.error === "string" ? err.error : `Delete profile failed (${res.status})`
+    );
+  }
+}
+
+export type ProfileBank = {
+  bank_id: number;
+  bank_name: string;
+  bank_type: BankType;
+  is_preferred: boolean;
+};
+
+export async function fetchBanksForProfile(profileId: number): Promise<ProfileBank[]> {
+  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/banks`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  const data = (await res.json()) as { banks: ProfileBank[] };
+  return data.banks;
+}
+
+export async function setBanksForProfile(
+  profileId: number,
+  preferredBankId: number | null,
+  additionalBankIds: number[]
+): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/banks`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      preferred_bank_id: preferredBankId,
+      additional_bank_ids: additionalBankIds,
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof err?.error === "string" ? err.error : `Update profile banks failed (${res.status})`
+    );
+  }
+}
+
 /** Triggered only by the "Get a second opinion" button in the chat UI.
  *  Returns the new critique run (its `reply` is the critique text itself,
  *  ready to render as its own card). */

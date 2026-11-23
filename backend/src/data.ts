@@ -561,3 +561,250 @@ export async function getAgentRunStats(): Promise<AgentRunStats> {
     topTools: topTools.rows.map((r) => ({ name: r.name, count: Number(r.count) })),
   };
 }
+
+// --- MF screener (design_considerations.txt, git-ignored) -- F1 data sources ---
+
+export type BankType = "bank" | "nbfc";
+
+export type BankRow = {
+  id: number;
+  name: string;
+  type: BankType;
+  created_at: string;
+};
+
+export async function listBanks(): Promise<BankRow[]> {
+  const { rows } = await pool.query<BankRow>(
+    `SELECT id, name, type, created_at FROM banks ORDER BY name`
+  );
+  return rows;
+}
+
+/** Accepts multiple names at once (the admin UI's comma-separated input),
+ *  all given the same type -- splitting into one insert per name on the
+ *  caller's side kept this simpler than a bulk-insert statement. */
+export async function addBanks(names: string[], type: BankType): Promise<void> {
+  for (const name of names) {
+    await pool.query(`INSERT INTO banks (name, type) VALUES ($1, $2)`, [name, type]);
+  }
+}
+
+export async function updateBank(id: number, name: string, type: BankType): Promise<void> {
+  const { rowCount } = await pool.query(
+    `UPDATE banks SET name = $1, type = $2 WHERE id = $3`,
+    [name, type, id]
+  );
+  if (rowCount === 0) throw new Error(`No bank with id ${id}`);
+}
+
+export async function removeBank(id: number): Promise<void> {
+  const { rows: rateRows } = await pool.query(`SELECT 1 FROM fd_banks WHERE bank_id = $1`, [id]);
+  if (rateRows.length > 0) {
+    throw new Error("Cannot delete this bank -- it still has FD rates on file. Remove those first.");
+  }
+  const { rows: profileRows } = await pool.query(
+    `SELECT 1 FROM investor_profile_banks WHERE bank_id = $1`,
+    [id]
+  );
+  if (profileRows.length > 0) {
+    throw new Error("Cannot delete this bank -- at least one investor profile still references it.");
+  }
+  const { rowCount } = await pool.query(`DELETE FROM banks WHERE id = $1`, [id]);
+  if (rowCount === 0) throw new Error(`No bank with id ${id}`);
+}
+
+export type FdRateRow = {
+  id: number;
+  bank_id: number;
+  bank_name: string;
+  bank_type: BankType;
+  tenure_months: number;
+  rate_pct: string;
+};
+
+export async function listFdRates(): Promise<FdRateRow[]> {
+  const { rows } = await pool.query<FdRateRow>(
+    `SELECT fb.id, fb.bank_id, b.name AS bank_name, b.type AS bank_type,
+            fb.tenure_months, fb.rate_pct
+     FROM fd_banks fb
+     JOIN banks b ON b.id = fb.bank_id
+     ORDER BY b.name, fb.tenure_months`
+  );
+  return rows;
+}
+
+export async function addFdRate(
+  bankId: number,
+  tenureMonths: number,
+  ratePct: number
+): Promise<void> {
+  try {
+    await pool.query(
+      `INSERT INTO fd_banks (bank_id, tenure_months, rate_pct) VALUES ($1, $2, $3)`,
+      [bankId, tenureMonths, ratePct]
+    );
+  } catch (err) {
+    // 23505 = unique_violation (bank_id, tenure_months) -- a predictable
+    // user error (re-adding a tenure that already exists), not a real
+    // failure, so it gets a clear message instead of a raw 500.
+    if ((err as { code?: string }).code === "23505") {
+      throw new Error(
+        `This bank already has a rate for ${tenureMonths}-month tenure -- edit it instead of adding a duplicate.`
+      );
+    }
+    throw err;
+  }
+}
+
+export async function updateFdRate(
+  id: number,
+  tenureMonths: number,
+  ratePct: number
+): Promise<void> {
+  const { rowCount } = await pool.query(
+    `UPDATE fd_banks SET tenure_months = $1, rate_pct = $2 WHERE id = $3`,
+    [tenureMonths, ratePct, id]
+  );
+  if (rowCount === 0) throw new Error(`No FD rate row with id ${id}`);
+}
+
+export async function removeFdRate(id: number): Promise<void> {
+  const { rowCount } = await pool.query(`DELETE FROM fd_banks WHERE id = $1`, [id]);
+  if (rowCount === 0) throw new Error(`No FD rate row with id ${id}`);
+}
+
+export type DataSourceRow = {
+  id: number;
+  source_uri: string | null;
+  last_refreshed_date: string | null;
+};
+
+/** fd_data_source/mf_data_source are quasi-singletons (one seeded row,
+ *  id=1) -- see migration 015. No "does a row exist yet" branch needed. */
+export async function getFdDataSource(): Promise<DataSourceRow> {
+  // to_char avoids node-postgres handing back a JS Date for the DATE
+  // column, which would serialize as a full ISO timestamp instead of
+  // a plain YYYY-MM-DD string.
+  const { rows } = await pool.query<DataSourceRow>(
+    `SELECT id, source_uri, to_char(last_refreshed_date, 'YYYY-MM-DD') AS last_refreshed_date
+     FROM fd_data_source WHERE id = 1`
+  );
+  return rows[0];
+}
+
+export async function updateFdDataSourceUri(sourceUri: string): Promise<void> {
+  await pool.query(`UPDATE fd_data_source SET source_uri = $1 WHERE id = 1`, [sourceUri]);
+}
+
+/** No scraper exists yet -- this only stamps the refresh date. Once a real
+ *  scraper is built, it calls this (or its own update) after actually
+ *  pulling fresh rates, not before. */
+export async function refreshFdDataSource(): Promise<void> {
+  await pool.query(`UPDATE fd_data_source SET last_refreshed_date = NOW()::date WHERE id = 1`);
+}
+
+export async function getMfDataSource(): Promise<DataSourceRow> {
+  const { rows } = await pool.query<DataSourceRow>(
+    `SELECT id, source_uri, to_char(last_refreshed_date, 'YYYY-MM-DD') AS last_refreshed_date
+     FROM mf_data_source WHERE id = 1`
+  );
+  return rows[0];
+}
+
+export async function updateMfDataSourceUri(sourceUri: string): Promise<void> {
+  await pool.query(`UPDATE mf_data_source SET source_uri = $1 WHERE id = 1`, [sourceUri]);
+}
+
+export async function refreshMfDataSource(): Promise<void> {
+  await pool.query(`UPDATE mf_data_source SET last_refreshed_date = NOW()::date WHERE id = 1`);
+}
+
+// --- MF screener -- F5.1 investor profiles ---
+
+export type InvestorProfileRow = {
+  id: number;
+  name: string;
+  created_at: string;
+};
+
+export async function listInvestorProfiles(): Promise<InvestorProfileRow[]> {
+  const { rows } = await pool.query<InvestorProfileRow>(
+    `SELECT id, name, created_at FROM investor_profiles ORDER BY name`
+  );
+  return rows;
+}
+
+export async function addInvestorProfile(name: string): Promise<void> {
+  try {
+    await pool.query(`INSERT INTO investor_profiles (name) VALUES ($1)`, [name]);
+  } catch (err) {
+    if ((err as { code?: string }).code === "23505") {
+      throw new Error(`A profile named "${name}" already exists.`);
+    }
+    throw err;
+  }
+}
+
+export async function removeInvestorProfile(id: number): Promise<void> {
+  const { rowCount } = await pool.query(`DELETE FROM investor_profiles WHERE id = $1`, [id]);
+  if (rowCount === 0) throw new Error(`No investor profile with id ${id}`);
+}
+
+export type ProfileBankRow = {
+  bank_id: number;
+  bank_name: string;
+  bank_type: BankType;
+  is_preferred: boolean;
+};
+
+export async function listBanksForProfile(profileId: number): Promise<ProfileBankRow[]> {
+  const { rows } = await pool.query<ProfileBankRow>(
+    `SELECT ipb.bank_id, b.name AS bank_name, b.type AS bank_type, ipb.is_preferred
+     FROM investor_profile_banks ipb
+     JOIN banks b ON b.id = ipb.bank_id
+     WHERE ipb.investor_profile_id = $1
+     ORDER BY ipb.is_preferred DESC, b.name`,
+    [profileId]
+  );
+  return rows;
+}
+
+/** Replaces the whole bank list for a profile in one go -- the UI is a
+ *  single-select preferred + multi-select additional, so "set everything
+ *  at once" is the natural shape, not incremental add/remove. Transactional
+ *  so a failure partway through never leaves the profile with, say, two
+ *  preferred banks or a half-updated list. */
+export async function setBanksForProfile(
+  profileId: number,
+  preferredBankId: number | null,
+  additionalBankIds: number[]
+): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`DELETE FROM investor_profile_banks WHERE investor_profile_id = $1`, [
+      profileId,
+    ]);
+    if (preferredBankId !== null) {
+      await client.query(
+        `INSERT INTO investor_profile_banks (investor_profile_id, bank_id, is_preferred)
+         VALUES ($1, $2, true)`,
+        [profileId, preferredBankId]
+      );
+    }
+    for (const bankId of additionalBankIds) {
+      if (bankId === preferredBankId) continue;
+      await client.query(
+        `INSERT INTO investor_profile_banks (investor_profile_id, bank_id, is_preferred)
+         VALUES ($1, $2, false)`,
+        [profileId, bankId]
+      );
+    }
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
