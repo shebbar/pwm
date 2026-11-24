@@ -468,7 +468,7 @@ apiRouter.delete("/llm-models/:id", async (req, res) => {
 
 // --- MF screener (design_considerations.txt, git-ignored) -- F1 data sources ---
 
-const bankTypeSchema = z.enum(["bank", "nbfc"]);
+const bankTypeSchema = z.enum(["large_bank", "small_bank", "nbfc"]);
 
 const addBanksSchema = z.object({
   // Comma-separated single input in the UI, split into an array before

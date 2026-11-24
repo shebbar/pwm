@@ -439,7 +439,18 @@ export async function fetchAgentRunStats(): Promise<AgentRunStats> {
 
 // --- MF screener (design_considerations.txt, git-ignored) -- F1 data sources ---
 
-export type BankType = "bank" | "nbfc";
+export type BankType = "large_bank" | "small_bank" | "nbfc";
+
+export const BANK_TYPE_LABELS: Record<BankType, string> = {
+  large_bank: "Large Bank",
+  small_bank: "Small Bank",
+  nbfc: "NBFC",
+};
+
+/** Large and small banks are both DICGC-insured up to Rs 5L; NBFCs aren't. */
+export function isInsured(type: BankType): boolean {
+  return type !== "nbfc";
+}
 
 export type Bank = {
   id: number;

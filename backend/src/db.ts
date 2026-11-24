@@ -79,6 +79,7 @@ const MIGRATION_FILES = [
   "013_agent_run_critiques.sql",
   "014_critic_llm_model.sql",
   "015_mf_screener_data_sources.sql",
+  "016_bank_type_categories.sql",
 ];
 
 export async function runMigrations(): Promise<void> {

@@ -4,8 +4,10 @@ import { useCallback, useEffect, useState } from "react";
 import {
   addBanks,
   addFdRate,
+  BANK_TYPE_LABELS,
   fetchBanks,
   fetchFdRates,
+  isInsured,
   removeBank,
   removeFdRate,
   updateBank,
@@ -14,6 +16,8 @@ import {
   type BankType,
   type FdRate,
 } from "@/lib/api";
+
+const BANK_TYPE_OPTIONS: BankType[] = ["large_bank", "small_bank", "nbfc"];
 
 function BankRow({
   bank,
@@ -32,7 +36,9 @@ function BankRow({
     return (
       <tr>
         <td className="px-3 py-2">{bank.name}</td>
-        <td className="px-3 py-2 text-zinc-500 dark:text-zinc-400">{bank.type}</td>
+        <td className="px-3 py-2 text-zinc-500 dark:text-zinc-400">
+          {BANK_TYPE_LABELS[bank.type]}
+        </td>
         <td className="px-3 py-2 text-right">
           <button
             type="button"
@@ -68,8 +74,11 @@ function BankRow({
           onChange={(e) => setType(e.target.value as BankType)}
           className="rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-900"
         >
-          <option value="bank">bank</option>
-          <option value="nbfc">nbfc</option>
+          {BANK_TYPE_OPTIONS.map((t) => (
+            <option key={t} value={t}>
+              {BANK_TYPE_LABELS[t]}
+            </option>
+          ))}
         </select>
       </td>
       <td className="px-3 py-2 text-right">
@@ -106,7 +115,7 @@ export function BanksSection() {
   const [error, setError] = useState<string | null>(null);
 
   const [newNames, setNewNames] = useState("");
-  const [newType, setNewType] = useState<BankType>("bank");
+  const [newType, setNewType] = useState<BankType>("large_bank");
   const [addingBank, setAddingBank] = useState(false);
 
   const [rateBankId, setRateBankId] = useState<number | "">("");
@@ -267,8 +276,11 @@ export function BanksSection() {
             onChange={(e) => setNewType(e.target.value as BankType)}
             className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
           >
-            <option value="bank">bank</option>
-            <option value="nbfc">nbfc</option>
+            {BANK_TYPE_OPTIONS.map((t) => (
+              <option key={t} value={t}>
+                {BANK_TYPE_LABELS[t]}
+              </option>
+            ))}
           </select>
         </label>
         <button
@@ -309,7 +321,23 @@ export function BanksSection() {
               <tr key={r.id}>
                 <td className="px-3 py-2">
                   {r.bank_name}{" "}
-                  <span className="text-xs text-zinc-400 dark:text-zinc-500">({r.bank_type})</span>
+                  <span className="text-xs text-zinc-400 dark:text-zinc-500">
+                    ({BANK_TYPE_LABELS[r.bank_type]})
+                  </span>{" "}
+                  <span
+                    title={
+                      isInsured(r.bank_type)
+                        ? "DICGC-insured up to Rs 5L"
+                        : "Not DICGC-insured"
+                    }
+                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                      isInsured(r.bank_type)
+                        ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300"
+                        : "bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300"
+                    }`}
+                  >
+                    {isInsured(r.bank_type) ? "Insured ≤ ₹5L" : "Not insured"}
+                  </span>
                 </td>
                 <td className="px-3 py-2">{r.tenure_months}</td>
                 <td className="px-3 py-2">{r.rate_pct}</td>

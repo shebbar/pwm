@@ -564,7 +564,7 @@ export async function getAgentRunStats(): Promise<AgentRunStats> {
 
 // --- MF screener (design_considerations.txt, git-ignored) -- F1 data sources ---
 
-export type BankType = "bank" | "nbfc";
+export type BankType = "large_bank" | "small_bank" | "nbfc";
 
 export type BankRow = {
   id: number;
