@@ -80,6 +80,8 @@ const MIGRATION_FILES = [
   "014_critic_llm_model.sql",
   "015_mf_screener_data_sources.sql",
   "016_bank_type_categories.sql",
+  "017_fd_universe_and_sources.sql",
+  "018_investor_gender_and_womens_fd_rate.sql",
 ];
 
 export async function runMigrations(): Promise<void> {

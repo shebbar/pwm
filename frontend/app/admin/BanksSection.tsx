@@ -3,21 +3,33 @@
 import { useCallback, useEffect, useState } from "react";
 import {
   addBanks,
-  addFdRate,
+  addFdDataSource,
+  addFdUniverseRate,
   BANK_TYPE_LABELS,
   fetchBanks,
-  fetchFdRates,
+  fetchFdDataSources,
+  fetchFdUniverse,
   isInsured,
+  refreshFdDataSource,
   removeBank,
-  removeFdRate,
+  removeFdDataSource,
+  removeFdUniverseRate,
   updateBank,
-  updateFdRate,
+  updateFdDataSource,
   type Bank,
   type BankType,
-  type FdRate,
+  type FdDataSource,
+  type FdUniverseRate,
 } from "@/lib/api";
 
 const BANK_TYPE_OPTIONS: BankType[] = ["large_bank", "small_bank", "nbfc"];
+const STALE_AFTER_DAYS = 60;
+
+function daysSince(dateStr: string | null): number | null {
+  if (!dateStr) return null;
+  const diffMs = Date.now() - new Date(dateStr).getTime();
+  return Math.floor(diffMs / (1000 * 60 * 60 * 24));
+}
 
 function BankRow({
   bank,
@@ -108,9 +120,141 @@ function BankRow({
   );
 }
 
+function FdDataSourceRow({
+  source,
+  onSave,
+  onRemove,
+  onRefresh,
+}: {
+  source: FdDataSource;
+  onSave: (
+    id: number,
+    name: string | null,
+    sourceUri: string,
+    altUri: string | null,
+    refreshCadenceDays: number
+  ) => Promise<void>;
+  onRemove: (id: number) => void;
+  onRefresh: (id: number) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [name, setName] = useState(source.name ?? "");
+  const [sourceUri, setSourceUri] = useState(source.source_uri);
+  const [altUri, setAltUri] = useState(source.alt_uri ?? "");
+  const [cadence, setCadence] = useState(String(source.refresh_cadence_days));
+
+  const days = daysSince(source.last_refreshed_date);
+  const stale = days === null || days >= source.refresh_cadence_days;
+
+  if (!editing) {
+    return (
+      <tr>
+        <td className="px-3 py-2">{source.bank_name}</td>
+        <td className="px-3 py-2 text-zinc-500 dark:text-zinc-400">{source.name ?? "—"}</td>
+        <td className="max-w-xs truncate px-3 py-2 text-zinc-500 dark:text-zinc-400">
+          {source.source_uri}
+        </td>
+        <td className={`px-3 py-2 text-xs ${stale ? "text-amber-700 dark:text-amber-400" : "text-zinc-500 dark:text-zinc-400"}`}>
+          {source.last_refreshed_date
+            ? `${source.last_refreshed_date} (${days}d ago)`
+            : "Never"}
+        </td>
+        <td className="px-3 py-2">{source.refresh_cadence_days}</td>
+        <td className="px-3 py-2 text-right">
+          <button
+            type="button"
+            onClick={() => onRefresh(source.id)}
+            className={`px-2 py-1 text-xs font-medium hover:underline ${
+              stale ? "text-amber-700 dark:text-amber-400" : "text-zinc-600 dark:text-zinc-400"
+            }`}
+          >
+            Refresh
+          </button>
+          <button
+            type="button"
+            onClick={() => setEditing(true)}
+            className="ml-2 px-2 py-1 text-xs font-medium text-zinc-600 hover:underline dark:text-zinc-400"
+          >
+            Edit
+          </button>
+          <button
+            type="button"
+            onClick={() => onRemove(source.id)}
+            className="ml-2 px-2 py-1 text-xs font-medium text-red-700 hover:underline dark:text-red-400"
+          >
+            Remove
+          </button>
+        </td>
+      </tr>
+    );
+  }
+
+  return (
+    <tr>
+      <td className="px-3 py-2">{source.bank_name}</td>
+      <td className="px-3 py-2">
+        <input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          className="w-full rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-900"
+        />
+      </td>
+      <td className="px-3 py-2">
+        <input
+          value={sourceUri}
+          onChange={(e) => setSourceUri(e.target.value)}
+          className="w-full rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-900"
+        />
+      </td>
+      <td className="px-3 py-2">
+        <input
+          value={altUri}
+          onChange={(e) => setAltUri(e.target.value)}
+          className="w-full rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-900"
+        />
+      </td>
+      <td className="px-3 py-2">
+        <input
+          type="number"
+          min={1}
+          value={cadence}
+          onChange={(e) => setCadence(e.target.value)}
+          className="w-20 rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-900"
+        />
+      </td>
+      <td className="px-3 py-2 text-right">
+        <button
+          type="button"
+          onClick={async () => {
+            await onSave(source.id, name || null, sourceUri, altUri || null, Number(cadence));
+            setEditing(false);
+          }}
+          className="px-2 py-1 text-xs font-medium text-zinc-900 hover:underline dark:text-zinc-100"
+        >
+          Save
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setName(source.name ?? "");
+            setSourceUri(source.source_uri);
+            setAltUri(source.alt_uri ?? "");
+            setCadence(String(source.refresh_cadence_days));
+            setEditing(false);
+          }}
+          className="ml-2 px-2 py-1 text-xs font-medium text-zinc-500 hover:underline dark:text-zinc-400"
+        >
+          Cancel
+        </button>
+      </td>
+    </tr>
+  );
+}
+
 export function BanksSection() {
   const [banks, setBanks] = useState<Bank[]>([]);
-  const [rates, setRates] = useState<FdRate[]>([]);
+  const [sources, setSources] = useState<FdDataSource[]>([]);
+  const [rates, setRates] = useState<FdUniverseRate[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -118,15 +262,28 @@ export function BanksSection() {
   const [newType, setNewType] = useState<BankType>("large_bank");
   const [addingBank, setAddingBank] = useState(false);
 
+  const [sourceBankId, setSourceBankId] = useState<number | "">("");
+  const [sourceName, setSourceName] = useState("");
+  const [sourceUri, setSourceUri] = useState("");
+  const [sourceAltUri, setSourceAltUri] = useState("");
+  const [sourceCadence, setSourceCadence] = useState("60");
+  const [addingSource, setAddingSource] = useState(false);
+
   const [rateBankId, setRateBankId] = useState<number | "">("");
-  const [rateTenure, setRateTenure] = useState("");
+  const [rateStart, setRateStart] = useState("");
+  const [rateEnd, setRateEnd] = useState("");
   const [rateValue, setRateValue] = useState("");
   const [addingRate, setAddingRate] = useState(false);
 
   const load = useCallback(async () => {
     try {
-      const [bankRows, rateRows] = await Promise.all([fetchBanks(), fetchFdRates()]);
+      const [bankRows, sourceRows, rateRows] = await Promise.all([
+        fetchBanks(),
+        fetchFdDataSources(),
+        fetchFdUniverse(),
+      ]);
       setBanks(bankRows);
+      setSources(sourceRows);
       setRates(rateRows);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load banks");
@@ -174,14 +331,76 @@ export function BanksSection() {
     }
   };
 
+  const handleAddSource = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (sourceBankId === "") return;
+    setAddingSource(true);
+    setError(null);
+    try {
+      await addFdDataSource(
+        sourceBankId,
+        sourceName || null,
+        sourceUri,
+        sourceAltUri || null,
+        Number(sourceCadence)
+      );
+      setSourceName("");
+      setSourceUri("");
+      setSourceAltUri("");
+      setSourceCadence("60");
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Add FD data source failed");
+    } finally {
+      setAddingSource(false);
+    }
+  };
+
+  const handleSaveSource = async (
+    id: number,
+    name: string | null,
+    uri: string,
+    altUri: string | null,
+    cadence: number
+  ) => {
+    setError(null);
+    try {
+      await updateFdDataSource(id, name, uri, altUri, cadence);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Update failed");
+    }
+  };
+
+  const handleRemoveSource = async (id: number) => {
+    setError(null);
+    try {
+      await removeFdDataSource(id);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Remove failed");
+    }
+  };
+
+  const handleRefreshSource = async (id: number) => {
+    setError(null);
+    try {
+      await refreshFdDataSource(id);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Refresh failed");
+    }
+  };
+
   const handleAddRate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (rateBankId === "") return;
     setAddingRate(true);
     setError(null);
     try {
-      await addFdRate(rateBankId, Number(rateTenure), Number(rateValue));
-      setRateTenure("");
+      await addFdUniverseRate(rateBankId, Number(rateStart), Number(rateEnd), Number(rateValue));
+      setRateStart("");
+      setRateEnd("");
       setRateValue("");
       await load();
     } catch (e) {
@@ -194,7 +413,7 @@ export function BanksSection() {
   const handleRemoveRate = async (id: number) => {
     setError(null);
     try {
-      await removeFdRate(id);
+      await removeFdUniverseRate(id);
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Remove failed");
@@ -210,12 +429,14 @@ export function BanksSection() {
     );
   }
 
+  const banksWithoutSource = banks.filter((b) => !sources.some((s) => s.bank_id === b.id));
+  const banksWithSource = banks.filter((b) => sources.some((s) => s.bank_id === b.id));
+
   return (
     <section>
       <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Banks</h2>
       <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-        The shared catalog of banks/NBFCs -- both her own and comparison-only entities. FD rates
-        are entered manually here for now, one row per bank-tenure combination.
+        The shared catalog of banks/NBFCs -- both her own and comparison-only entities.
       </p>
 
       {error && (
@@ -252,10 +473,7 @@ export function BanksSection() {
         </table>
       </div>
 
-      <form
-        onSubmit={handleAddBanks}
-        className="mt-3 grid gap-3 sm:grid-cols-3 sm:items-end"
-      >
+      <form onSubmit={handleAddBanks} className="mt-3 grid gap-3 sm:grid-cols-3 sm:items-end">
         <label className="block sm:col-span-2">
           <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
             Name(s), comma separated
@@ -292,7 +510,125 @@ export function BanksSection() {
         </button>
       </form>
 
+      <h3 className="mt-6 text-sm font-semibold text-zinc-900 dark:text-zinc-100">FD data sources</h3>
+      <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+        One source per bank -- where its FD rates get scraped from. No scraper is wired up yet;
+        "Refresh" just stamps today's date. A bank needs a source here before it can have rates below.
+      </p>
+      <div className="mt-2 overflow-x-auto rounded-xl border border-zinc-200 dark:border-zinc-800">
+        <table className="min-w-full divide-y divide-zinc-200 text-sm dark:divide-zinc-800">
+          <thead className="bg-zinc-50 dark:bg-zinc-900/50">
+            <tr>
+              <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">Bank</th>
+              <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">Name</th>
+              <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
+                Source URI
+              </th>
+              <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
+                Last refreshed
+              </th>
+              <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
+                Cadence (days)
+              </th>
+              <th className="px-3 py-2 text-right font-medium text-zinc-600 dark:text-zinc-400" />
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-zinc-100 bg-white dark:divide-zinc-800 dark:bg-zinc-950">
+            {sources.length === 0 && (
+              <tr>
+                <td colSpan={6} className="px-3 py-4 text-center text-zinc-400 dark:text-zinc-500">
+                  No data sources yet.
+                </td>
+              </tr>
+            )}
+            {sources.map((s) => (
+              <FdDataSourceRow
+                key={s.id}
+                source={s}
+                onSave={handleSaveSource}
+                onRemove={handleRemoveSource}
+                onRefresh={handleRefreshSource}
+              />
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <form onSubmit={handleAddSource} className="mt-3 grid gap-3 sm:grid-cols-5 sm:items-end">
+        <label className="block">
+          <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">Bank</span>
+          <select
+            required
+            value={sourceBankId}
+            onChange={(e) => setSourceBankId(e.target.value ? Number(e.target.value) : "")}
+            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+          >
+            <option value="">Select…</option>
+            {banksWithoutSource.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="block">
+          <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
+            Name (optional)
+          </span>
+          <input
+            type="text"
+            value={sourceName}
+            onChange={(e) => setSourceName(e.target.value)}
+            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+          />
+        </label>
+        <label className="block">
+          <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">Source URI</span>
+          <input
+            type="text"
+            required
+            value={sourceUri}
+            onChange={(e) => setSourceUri(e.target.value)}
+            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+          />
+        </label>
+        <label className="block">
+          <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
+            Alt URI (optional)
+          </span>
+          <input
+            type="text"
+            value={sourceAltUri}
+            onChange={(e) => setSourceAltUri(e.target.value)}
+            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+          />
+        </label>
+        <label className="block">
+          <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
+            Cadence (days)
+          </span>
+          <input
+            type="number"
+            min={1}
+            value={sourceCadence}
+            onChange={(e) => setSourceCadence(e.target.value)}
+            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+          />
+        </label>
+        <button
+          type="submit"
+          disabled={addingSource}
+          className="rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-600 dark:text-zinc-200 dark:hover:bg-zinc-900 sm:col-span-5"
+        >
+          {addingSource ? "Adding…" : "+ Add data source"}
+        </button>
+      </form>
+
       <h3 className="mt-6 text-sm font-semibold text-zinc-900 dark:text-zinc-100">FD rates</h3>
+      <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+        Tenure is a range (e.g. "46-60 days"), not a single value -- matches how banks actually
+        publish FD rate cards. Ranges can't overlap for the same bank.
+      </p>
       <div className="mt-2 overflow-x-auto rounded-xl border border-zinc-200 dark:border-zinc-800">
         <table className="min-w-full divide-y divide-zinc-200 text-sm dark:divide-zinc-800">
           <thead className="bg-zinc-50 dark:bg-zinc-900/50">
@@ -301,7 +637,7 @@ export function BanksSection() {
                 Bank
               </th>
               <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
-                Tenure (months)
+                Tenure (days)
               </th>
               <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
                 Rate (%)
@@ -325,11 +661,7 @@ export function BanksSection() {
                     ({BANK_TYPE_LABELS[r.bank_type]})
                   </span>{" "}
                   <span
-                    title={
-                      isInsured(r.bank_type)
-                        ? "DICGC-insured up to Rs 5L"
-                        : "Not DICGC-insured"
-                    }
+                    title={isInsured(r.bank_type) ? "DICGC-insured up to Rs 5L" : "Not DICGC-insured"}
                     className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
                       isInsured(r.bank_type)
                         ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300"
@@ -339,7 +671,9 @@ export function BanksSection() {
                     {isInsured(r.bank_type) ? "Insured ≤ ₹5L" : "Not insured"}
                   </span>
                 </td>
-                <td className="px-3 py-2">{r.tenure_months}</td>
+                <td className="px-3 py-2">
+                  {r.tenure_start_days}–{r.tenure_end_days}
+                </td>
                 <td className="px-3 py-2">{r.rate_pct}</td>
                 <td className="px-3 py-2 text-right">
                   <button
@@ -356,57 +690,74 @@ export function BanksSection() {
         </table>
       </div>
 
-      <form onSubmit={handleAddRate} className="mt-3 grid gap-3 sm:grid-cols-4 sm:items-end">
-        <label className="block">
-          <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">Bank</span>
-          <select
-            required
-            value={rateBankId}
-            onChange={(e) => setRateBankId(e.target.value ? Number(e.target.value) : "")}
-            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+      {banksWithSource.length === 0 ? (
+        <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">
+          No banks have a data source configured yet -- add one above first.
+        </p>
+      ) : (
+        <form onSubmit={handleAddRate} className="mt-3 grid gap-3 sm:grid-cols-4 sm:items-end">
+          <label className="block">
+            <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">Bank</span>
+            <select
+              required
+              value={rateBankId}
+              onChange={(e) => setRateBankId(e.target.value ? Number(e.target.value) : "")}
+              className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            >
+              <option value="">Select…</option>
+              {banksWithSource.map((b) => (
+                <option key={b.id} value={b.id}>
+                  {b.name}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="block">
+            <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
+              Tenure start (days)
+            </span>
+            <input
+              type="number"
+              required
+              min={1}
+              value={rateStart}
+              onChange={(e) => setRateStart(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            />
+          </label>
+          <label className="block">
+            <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
+              Tenure end (days)
+            </span>
+            <input
+              type="number"
+              required
+              min={1}
+              value={rateEnd}
+              onChange={(e) => setRateEnd(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            />
+          </label>
+          <label className="block">
+            <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">Rate (%)</span>
+            <input
+              type="number"
+              required
+              step="0.01"
+              value={rateValue}
+              onChange={(e) => setRateValue(e.target.value)}
+              className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            />
+          </label>
+          <button
+            type="submit"
+            disabled={addingRate}
+            className="rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-600 dark:text-zinc-200 dark:hover:bg-zinc-900 sm:col-span-4"
           >
-            <option value="">Select…</option>
-            {banks.map((b) => (
-              <option key={b.id} value={b.id}>
-                {b.name}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label className="block">
-          <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
-            Tenure (months)
-          </span>
-          <input
-            type="number"
-            required
-            min={1}
-            value={rateTenure}
-            onChange={(e) => setRateTenure(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-          />
-        </label>
-        <label className="block">
-          <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
-            Rate (%)
-          </span>
-          <input
-            type="number"
-            required
-            step="0.01"
-            value={rateValue}
-            onChange={(e) => setRateValue(e.target.value)}
-            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-          />
-        </label>
-        <button
-          type="submit"
-          disabled={addingRate}
-          className="rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-600 dark:text-zinc-200 dark:hover:bg-zinc-900"
-        >
-          {addingRate ? "Adding…" : "+ Add rate"}
-        </button>
-      </form>
+            {addingRate ? "Adding…" : "+ Add rate"}
+          </button>
+        </form>
+      )}
     </section>
   );
 }

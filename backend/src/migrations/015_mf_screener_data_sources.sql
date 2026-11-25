@@ -16,42 +16,29 @@ CREATE TABLE IF NOT EXISTS banks (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- One row per bank+tenure combination -- a bank has a different rate per
--- tenure, so this can't live as columns on banks itself (that was an
--- earlier, since-corrected bug: tenure+rate directly on banks would mean
--- one bank needing multiple ids, breaking investor_profile_banks.bank_id's
--- ability to point at a single stable value). tenure_months (not a tenure
--- label string) so a chosen duration can be matched against it later.
-CREATE TABLE IF NOT EXISTS fd_banks (
-  id SERIAL PRIMARY KEY,
-  bank_id INTEGER NOT NULL REFERENCES banks(id),
-  tenure_months INTEGER NOT NULL CHECK (tenure_months > 0),
-  rate_pct NUMERIC(5, 2) NOT NULL,
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  UNIQUE (bank_id, tenure_months)
-);
-
--- Source-registry rows for the (not yet built) FD/MF scrapers -- source uri
--- + staleness tracking, not the actual rate/fund data itself. Two separate
--- tables, not one row-per-kind table, per the design doc's explicit call.
--- Each is a quasi-singleton (one row expected), same convention
--- app_settings already uses -- not DB-enforced, just how it's used.
-CREATE TABLE IF NOT EXISTS fd_data_source (
-  id SERIAL PRIMARY KEY,
-  source_uri TEXT,
-  last_refreshed_date DATE
-);
-
+-- fd_banks and fd_data_source (originally created here as a quasi-
+-- singleton, mirroring mf_data_source below) were both fully superseded
+-- by migration 017 -- fd_banks dropped outright in favor of fd_universe,
+-- and fd_data_source restructured from a singleton into one row per bank
+-- (DROP + CREATE, not an ALTER). Since every migration file replays on
+-- every boot (see db.ts's runMigrations -- no applied-migrations tracking
+-- table, idempotency comes from IF NOT EXISTS/IF EXISTS guards), this
+-- file's original fd_data_source seed INSERT became actively broken the
+-- moment 017 shipped: it no longer supplies a bank_id, which the new
+-- schema requires NOT NULL. Removed here rather than left in, since 017
+-- is fully self-sufficient for creating fd_data_source from scratch and
+-- doesn't depend on anything this file used to do for it.
 CREATE TABLE IF NOT EXISTS mf_data_source (
   id SERIAL PRIMARY KEY,
   source_uri TEXT,
   last_refreshed_date DATE
 );
 
--- Pre-seed the one row each so the app only ever UPDATEs a known row,
--- never has to handle "no row yet" as a separate case.
-INSERT INTO fd_data_source (id, source_uri, last_refreshed_date)
-  VALUES (1, NULL, NULL) ON CONFLICT (id) DO NOTHING;
+-- Pre-seed the one row so the app only ever UPDATEs a known row, never
+-- has to handle "no row yet" as a separate case. mf_data_source itself
+-- (unlike fd_data_source above) was never restructured by a later
+-- migration -- 017 only ALTERed it with new nullable columns -- so this
+-- INSERT is still safe to replay.
 INSERT INTO mf_data_source (id, source_uri, last_refreshed_date)
   VALUES (1, NULL, NULL) ON CONFLICT (id) DO NOTHING;
 

@@ -507,31 +507,132 @@ export async function removeBank(id: number): Promise<void> {
   }
 }
 
-export type FdRate = {
+export type FdDataSource = {
   id: number;
   bank_id: number;
   bank_name: string;
   bank_type: BankType;
-  tenure_months: number;
+  name: string | null;
+  source_uri: string;
+  alt_uri: string | null;
+  last_refreshed_date: string | null;
+  refresh_cadence_days: number;
+};
+
+export async function fetchFdDataSources(): Promise<FdDataSource[]> {
+  const res = await fetch(`${apiBase()}/api/fd-data-sources`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  const data = (await res.json()) as { sources: FdDataSource[] };
+  return data.sources;
+}
+
+export async function addFdDataSource(
+  bankId: number,
+  name: string | null,
+  sourceUri: string,
+  altUri: string | null,
+  refreshCadenceDays: number
+): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/fd-data-sources`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      bank_id: bankId,
+      name,
+      source_uri: sourceUri,
+      alt_uri: altUri,
+      refresh_cadence_days: refreshCadenceDays,
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof err?.error === "string" ? err.error : `Add FD data source failed (${res.status})`
+    );
+  }
+}
+
+export async function updateFdDataSource(
+  id: number,
+  name: string | null,
+  sourceUri: string,
+  altUri: string | null,
+  refreshCadenceDays: number
+): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/fd-data-sources/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name,
+      source_uri: sourceUri,
+      alt_uri: altUri,
+      refresh_cadence_days: refreshCadenceDays,
+    }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof err?.error === "string" ? err.error : `Update FD data source failed (${res.status})`
+    );
+  }
+}
+
+export async function removeFdDataSource(id: number): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/fd-data-sources/${id}`, { method: "DELETE" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof err?.error === "string" ? err.error : `Delete FD data source failed (${res.status})`
+    );
+  }
+}
+
+/** No scraper exists yet -- this stamps last_refreshed_date to now, it
+ *  doesn't actually pull fresh rates. */
+export async function refreshFdDataSource(id: number): Promise<FdDataSource> {
+  const res = await fetch(`${apiBase()}/api/fd-data-sources/${id}/refresh`, { method: "POST" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof err?.error === "string" ? err.error : `Refresh FD data source failed (${res.status})`
+    );
+  }
+  return res.json();
+}
+
+export type FdUniverseRate = {
+  id: number;
+  data_source_id: number;
+  bank_id: number;
+  bank_name: string;
+  bank_type: BankType;
+  tenure_start_days: number;
+  tenure_end_days: number;
   rate_pct: string;
 };
 
-export async function fetchFdRates(): Promise<FdRate[]> {
-  const res = await fetch(`${apiBase()}/api/fd-rates`, { cache: "no-store" });
+export async function fetchFdUniverse(): Promise<FdUniverseRate[]> {
+  const res = await fetch(`${apiBase()}/api/fd-universe`, { cache: "no-store" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
-  const data = (await res.json()) as { rates: FdRate[] };
+  const data = (await res.json()) as { rates: FdUniverseRate[] };
   return data.rates;
 }
 
-export async function addFdRate(
+export async function addFdUniverseRate(
   bankId: number,
-  tenureMonths: number,
+  tenureStartDays: number,
+  tenureEndDays: number,
   ratePct: number
 ): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/fd-rates`, {
+  const res = await fetch(`${apiBase()}/api/fd-universe`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ bank_id: bankId, tenure_months: tenureMonths, rate_pct: ratePct }),
+    body: JSON.stringify({
+      bank_id: bankId,
+      tenure_start_days: tenureStartDays,
+      tenure_end_days: tenureEndDays,
+      rate_pct: ratePct,
+    }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -541,15 +642,20 @@ export async function addFdRate(
   }
 }
 
-export async function updateFdRate(
+export async function updateFdUniverseRate(
   id: number,
-  tenureMonths: number,
+  tenureStartDays: number,
+  tenureEndDays: number,
   ratePct: number
 ): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/fd-rates/${id}`, {
+  const res = await fetch(`${apiBase()}/api/fd-universe/${id}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ tenure_months: tenureMonths, rate_pct: ratePct }),
+    body: JSON.stringify({
+      tenure_start_days: tenureStartDays,
+      tenure_end_days: tenureEndDays,
+      rate_pct: ratePct,
+    }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -559,8 +665,8 @@ export async function updateFdRate(
   }
 }
 
-export async function removeFdRate(id: number): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/fd-rates/${id}`, { method: "DELETE" });
+export async function removeFdUniverseRate(id: number): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/fd-universe/${id}`, { method: "DELETE" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(
@@ -569,51 +675,41 @@ export async function removeFdRate(id: number): Promise<void> {
   }
 }
 
-export type DataSource = {
+export type MfDataSource = {
   id: number;
+  name: string | null;
   source_uri: string | null;
+  alt_uri: string | null;
   last_refreshed_date: string | null;
+  refresh_cadence_days: number;
 };
 
-export async function fetchFdDataSource(): Promise<DataSource> {
-  const res = await fetch(`${apiBase()}/api/data-sources/fd`, { cache: "no-store" });
-  if (!res.ok) throw new Error(`API error ${res.status}`);
-  return res.json();
-}
-
-export async function updateFdDataSourceUri(sourceUri: string): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/data-sources/fd`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ source_uri: sourceUri }),
-  });
-  if (!res.ok) throw new Error(`API error ${res.status}`);
-}
-
-/** No scraper exists yet -- this stamps last_refreshed_date to now, it
- *  doesn't actually pull fresh rates. */
-export async function refreshFdDataSource(): Promise<DataSource> {
-  const res = await fetch(`${apiBase()}/api/data-sources/fd/refresh`, { method: "POST" });
-  if (!res.ok) throw new Error(`API error ${res.status}`);
-  return res.json();
-}
-
-export async function fetchMfDataSource(): Promise<DataSource> {
+export async function fetchMfDataSource(): Promise<MfDataSource> {
   const res = await fetch(`${apiBase()}/api/data-sources/mf`, { cache: "no-store" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   return res.json();
 }
 
-export async function updateMfDataSourceUri(sourceUri: string): Promise<void> {
+export async function updateMfDataSource(
+  name: string | null,
+  sourceUri: string,
+  altUri: string | null,
+  refreshCadenceDays: number
+): Promise<void> {
   const res = await fetch(`${apiBase()}/api/data-sources/mf`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ source_uri: sourceUri }),
+    body: JSON.stringify({
+      name,
+      source_uri: sourceUri,
+      alt_uri: altUri,
+      refresh_cadence_days: refreshCadenceDays,
+    }),
   });
   if (!res.ok) throw new Error(`API error ${res.status}`);
 }
 
-export async function refreshMfDataSource(): Promise<DataSource> {
+export async function refreshMfDataSource(): Promise<MfDataSource> {
   const res = await fetch(`${apiBase()}/api/data-sources/mf/refresh`, { method: "POST" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   return res.json();

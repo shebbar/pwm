@@ -2,16 +2,11 @@
 
 import { useCallback, useEffect, useState } from "react";
 import {
-  fetchFdDataSource,
   fetchMfDataSource,
-  refreshFdDataSource,
   refreshMfDataSource,
-  updateFdDataSourceUri,
-  updateMfDataSourceUri,
-  type DataSource,
+  updateMfDataSource,
+  type MfDataSource,
 } from "@/lib/api";
-
-const STALE_AFTER_DAYS = 60;
 
 function daysSince(dateStr: string | null): number | null {
   if (!dateStr) return null;
@@ -19,106 +14,27 @@ function daysSince(dateStr: string | null): number | null {
   return Math.floor(diffMs / (1000 * 60 * 60 * 24));
 }
 
-function SourceRow({
-  label,
-  source,
-  loading,
-  refreshing,
-  onSaveUri,
-  onRefresh,
-}: {
-  label: string;
-  source: DataSource | null;
-  loading: boolean;
-  refreshing: boolean;
-  onSaveUri: (uri: string) => void;
-  onRefresh: () => void;
-}) {
-  const [uri, setUri] = useState("");
-
-  useEffect(() => {
-    setUri(source?.source_uri ?? "");
-  }, [source?.source_uri]);
-
-  const days = daysSince(source?.last_refreshed_date ?? null);
-  const stale = days === null || days >= STALE_AFTER_DAYS;
-
-  return (
-    <div className="rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
-      <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-50">{label}</p>
-      {loading ? (
-        <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">Loading…</p>
-      ) : (
-        <>
-          <label className="mt-3 block">
-            <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
-              Source URI
-            </span>
-            <div className="mt-1 flex gap-2">
-              <input
-                type="text"
-                value={uri}
-                onChange={(e) => setUri(e.target.value)}
-                placeholder="https://..."
-                className="flex-1 rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-              />
-              <button
-                type="button"
-                onClick={() => onSaveUri(uri)}
-                className="rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-800 hover:bg-zinc-50 dark:border-zinc-600 dark:text-zinc-200 dark:hover:bg-zinc-900"
-              >
-                Save
-              </button>
-            </div>
-          </label>
-
-          <div className="mt-3 flex items-center justify-between">
-            <p
-              className={`text-xs ${
-                stale
-                  ? "text-amber-700 dark:text-amber-400"
-                  : "text-zinc-500 dark:text-zinc-400"
-              }`}
-            >
-              {source?.last_refreshed_date
-                ? `Last refreshed ${source.last_refreshed_date} (${days} day${days === 1 ? "" : "s"} ago)`
-                : "Never refreshed"}
-              {stale && " — refresh recommended"}
-            </p>
-            <button
-              type="button"
-              disabled={refreshing}
-              onClick={onRefresh}
-              className={`rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-60 ${
-                stale
-                  ? "bg-amber-600 text-white hover:bg-amber-700"
-                  : "border border-zinc-300 text-zinc-800 hover:bg-zinc-50 dark:border-zinc-600 dark:text-zinc-200 dark:hover:bg-zinc-900"
-              }`}
-            >
-              {refreshing ? "Refreshing…" : "Refresh now"}
-            </button>
-          </div>
-        </>
-      )}
-    </div>
-  );
-}
-
 export function DataSourcesSection() {
-  const [fd, setFd] = useState<DataSource | null>(null);
-  const [mf, setMf] = useState<DataSource | null>(null);
+  const [mf, setMf] = useState<MfDataSource | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [refreshingFd, setRefreshingFd] = useState(false);
-  const [refreshingMf, setRefreshingMf] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+
+  const [name, setName] = useState("");
+  const [sourceUri, setSourceUri] = useState("");
+  const [altUri, setAltUri] = useState("");
+  const [cadence, setCadence] = useState("1");
 
   const load = useCallback(async () => {
     try {
-      const [fdSource, mfSource] = await Promise.all([fetchFdDataSource(), fetchMfDataSource()]);
-      setFd(fdSource);
+      const mfSource = await fetchMfDataSource();
       setMf(mfSource);
+      setName(mfSource.name ?? "");
+      setSourceUri(mfSource.source_uri ?? "");
+      setAltUri(mfSource.alt_uri ?? "");
+      setCadence(String(mfSource.refresh_cadence_days));
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to load data sources");
+      setError(e instanceof Error ? e.message : "Failed to load data source");
     } finally {
       setLoading(false);
     }
@@ -128,56 +44,39 @@ export function DataSourcesSection() {
     void load();
   }, [load]);
 
-  const handleSaveFdUri = async (uri: string) => {
+  const handleSave = async () => {
     setError(null);
     try {
-      await updateFdDataSourceUri(uri);
-      await load();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Failed to save FD source");
-    }
-  };
-
-  const handleSaveMfUri = async (uri: string) => {
-    setError(null);
-    try {
-      await updateMfDataSourceUri(uri);
+      await updateMfDataSource(name || null, sourceUri, altUri || null, Number(cadence));
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to save MF source");
     }
   };
 
-  const handleRefreshFd = async () => {
-    setRefreshingFd(true);
-    setError(null);
-    try {
-      setFd(await refreshFdDataSource());
-    } catch (e) {
-      setError(e instanceof Error ? e.message : "Refresh failed");
-    } finally {
-      setRefreshingFd(false);
-    }
-  };
-
-  const handleRefreshMf = async () => {
-    setRefreshingMf(true);
+  const handleRefresh = async () => {
+    setRefreshing(true);
     setError(null);
     try {
       setMf(await refreshMfDataSource());
     } catch (e) {
       setError(e instanceof Error ? e.message : "Refresh failed");
     } finally {
-      setRefreshingMf(false);
+      setRefreshing(false);
     }
   };
+
+  const days = daysSince(mf?.last_refreshed_date ?? null);
+  const cadenceDays = mf?.refresh_cadence_days ?? 1;
+  const stale = days === null || days >= cadenceDays;
 
   return (
     <section>
       <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Data sources</h2>
       <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-        Where FD and MF data comes from, and how stale it is. No scraper is wired up yet --
-        "Refresh now" just stamps today's date for now, it doesn't pull real numbers.
+        Where MF NAV data comes from, and how stale it is. FD sourcing is per-bank -- see the
+        Banks section below. No scraper/fetcher is wired up yet -- "Refresh now" just stamps
+        today's date, it doesn't pull real numbers.
       </p>
 
       {error && (
@@ -186,23 +85,90 @@ export function DataSourcesSection() {
         </p>
       )}
 
-      <div className="mt-4 grid gap-4 sm:grid-cols-2">
-        <SourceRow
-          label="FD rates"
-          source={fd}
-          loading={loading}
-          refreshing={refreshingFd}
-          onSaveUri={handleSaveFdUri}
-          onRefresh={handleRefreshFd}
-        />
-        <SourceRow
-          label="MF data"
-          source={mf}
-          loading={loading}
-          refreshing={refreshingMf}
-          onSaveUri={handleSaveMfUri}
-          onRefresh={handleRefreshMf}
-        />
+      <div className="mt-4 max-w-md rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
+        <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-50">MF data (AMFI)</p>
+        {loading ? (
+          <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">Loading…</p>
+        ) : (
+          <>
+            <label className="mt-3 block">
+              <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">Name</span>
+              <input
+                type="text"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+              />
+            </label>
+            <label className="mt-3 block">
+              <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
+                Source URI
+              </span>
+              <input
+                type="text"
+                value={sourceUri}
+                onChange={(e) => setSourceUri(e.target.value)}
+                placeholder="https://..."
+                className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+              />
+            </label>
+            <label className="mt-3 block">
+              <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
+                Alt URI (optional)
+              </span>
+              <input
+                type="text"
+                value={altUri}
+                onChange={(e) => setAltUri(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+              />
+            </label>
+            <label className="mt-3 block">
+              <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
+                Refresh cadence (days)
+              </span>
+              <input
+                type="number"
+                min={1}
+                value={cadence}
+                onChange={(e) => setCadence(e.target.value)}
+                className="mt-1 w-32 rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={handleSave}
+              className="mt-3 rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-800 hover:bg-zinc-50 dark:border-zinc-600 dark:text-zinc-200 dark:hover:bg-zinc-900"
+            >
+              Save
+            </button>
+
+            <div className="mt-4 flex items-center justify-between border-t border-zinc-200 pt-3 dark:border-zinc-800">
+              <p
+                className={`text-xs ${
+                  stale ? "text-amber-700 dark:text-amber-400" : "text-zinc-500 dark:text-zinc-400"
+                }`}
+              >
+                {mf?.last_refreshed_date
+                  ? `Last refreshed ${mf.last_refreshed_date} (${days} day${days === 1 ? "" : "s"} ago)`
+                  : "Never refreshed"}
+                {stale && " — refresh recommended"}
+              </p>
+              <button
+                type="button"
+                disabled={refreshing}
+                onClick={handleRefresh}
+                className={`rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-60 ${
+                  stale
+                    ? "bg-amber-600 text-white hover:bg-amber-700"
+                    : "border border-zinc-300 text-zinc-800 hover:bg-zinc-50 dark:border-zinc-600 dark:text-zinc-200 dark:hover:bg-zinc-900"
+                }`}
+              >
+                {refreshing ? "Refreshing…" : "Refresh now"}
+              </button>
+            </div>
+          </>
+        )}
       </div>
     </section>
   );

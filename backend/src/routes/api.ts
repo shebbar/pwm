@@ -8,21 +8,22 @@ import {
   activateCriticLlmModel,
   activateLlmModel,
   addBanks,
-  addFdRate,
+  addFdDataSource,
+  addFdUniverseRate,
   addInvestorProfile,
   addLlmModel,
   approvePendingAction,
   filterLumps,
   getAgentRun,
   getAgentRunStats,
-  getFdDataSource,
   getMfDataSource,
   linkPendingActionsToRun,
   listAgentRuns,
   listBanks,
   listBanksForProfile,
   listCritiquesForRun,
-  listFdRates,
+  listFdDataSources,
+  listFdUniverse,
   listInvestorProfiles,
   listLlmModels,
   listPendingActions,
@@ -36,14 +37,15 @@ import {
   refreshMfDataSource,
   rejectPendingAction,
   removeBank,
-  removeFdRate,
+  removeFdDataSource,
+  removeFdUniverseRate,
   removeInvestorProfile,
   removeLlmModel,
   setBanksForProfile,
   updateBank,
-  updateFdDataSourceUri,
-  updateFdRate,
-  updateMfDataSourceUri,
+  updateFdDataSource,
+  updateFdUniverseRate,
+  updateMfDataSource,
   type BankType,
   type PendingActionStatus,
 } from "../data.js";
@@ -483,17 +485,41 @@ const updateBankSchema = z.object({
   type: bankTypeSchema,
 });
 
-const fdRateSchema = z.object({
-  tenure_months: z.number().int().positive(),
-  rate_pct: z.number().finite(),
+const fdDataSourceSchema = z.object({
+  name: z.string().trim().min(1).nullable().optional().default(null),
+  source_uri: z.string().trim().min(1),
+  alt_uri: z.string().trim().min(1).nullable().optional().default(null),
+  refresh_cadence_days: z.number().int().positive().optional().default(60),
 });
 
-const addFdRateSchema = fdRateSchema.extend({
+const addFdDataSourceSchema = fdDataSourceSchema.extend({
   bank_id: z.number().int().positive(),
 });
 
-const dataSourceUriSchema = z.object({
+const fdUniverseRateFields = {
+  tenure_start_days: z.number().int().positive(),
+  tenure_end_days: z.number().int().positive(),
+  rate_pct: z.number().finite(),
+};
+
+const rangeRefinement = (v: { tenure_start_days: number; tenure_end_days: number }) =>
+  v.tenure_end_days >= v.tenure_start_days;
+const rangeRefinementOptions = {
+  message: "tenure_end_days must be >= tenure_start_days",
+  path: ["tenure_end_days"],
+};
+
+const fdUniverseRateSchema = z.object(fdUniverseRateFields).refine(rangeRefinement, rangeRefinementOptions);
+
+const addFdUniverseRateSchema = z
+  .object({ bank_id: z.number().int().positive(), ...fdUniverseRateFields })
+  .refine(rangeRefinement, rangeRefinementOptions);
+
+const mfDataSourceSchema = z.object({
+  name: z.string().trim().min(1).nullable().optional().default(null),
   source_uri: z.string().trim().min(1),
+  alt_uri: z.string().trim().min(1).nullable().optional().default(null),
+  refresh_cadence_days: z.number().int().positive().optional().default(1),
 });
 
 apiRouter.get("/banks", async (_req, res, next) => {
@@ -541,82 +567,126 @@ apiRouter.delete("/banks/:id", async (req, res) => {
   }
 });
 
-apiRouter.get("/fd-rates", async (_req, res, next) => {
+apiRouter.get("/fd-data-sources", async (_req, res, next) => {
   try {
-    res.json({ rates: await listFdRates() });
+    res.json({ sources: await listFdDataSources() });
   } catch (e) {
     next(e);
   }
 });
 
-apiRouter.post("/fd-rates", async (req, res) => {
-  const parsed = addFdRateSchema.safeParse(req.body);
+apiRouter.post("/fd-data-sources", async (req, res) => {
+  const parsed = addFdDataSourceSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.flatten() });
     return;
   }
   try {
-    await addFdRate(parsed.data.bank_id, parsed.data.tenure_months, parsed.data.rate_pct);
+    await addFdDataSource(
+      parsed.data.bank_id,
+      parsed.data.name,
+      parsed.data.source_uri,
+      parsed.data.alt_uri,
+      parsed.data.refresh_cadence_days
+    );
     res.json({ ok: true });
   } catch (e) {
-    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to add FD rate" });
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to add FD data source" });
   }
 });
 
-apiRouter.put("/fd-rates/:id", async (req, res) => {
-  const parsed = fdRateSchema.safeParse(req.body);
+apiRouter.put("/fd-data-sources/:id", async (req, res) => {
+  const parsed = fdDataSourceSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.flatten() });
     return;
   }
   try {
-    await updateFdRate(Number(req.params.id), parsed.data.tenure_months, parsed.data.rate_pct);
+    await updateFdDataSource(
+      Number(req.params.id),
+      parsed.data.name,
+      parsed.data.source_uri,
+      parsed.data.alt_uri,
+      parsed.data.refresh_cadence_days
+    );
     res.json({ ok: true });
   } catch (e) {
-    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update FD rate" });
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update FD data source" });
   }
 });
 
-apiRouter.delete("/fd-rates/:id", async (req, res) => {
+apiRouter.delete("/fd-data-sources/:id", async (req, res) => {
   try {
-    await removeFdRate(Number(req.params.id));
+    await removeFdDataSource(Number(req.params.id));
     res.json({ ok: true });
   } catch (e) {
-    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to delete FD rate" });
-  }
-});
-
-apiRouter.get("/data-sources/fd", async (_req, res, next) => {
-  try {
-    res.json(await getFdDataSource());
-  } catch (e) {
-    next(e);
-  }
-});
-
-apiRouter.put("/data-sources/fd", async (req, res) => {
-  const parsed = dataSourceUriSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.flatten() });
-    return;
-  }
-  try {
-    await updateFdDataSourceUri(parsed.data.source_uri);
-    res.json({ ok: true });
-  } catch (e) {
-    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update FD source" });
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to delete FD data source" });
   }
 });
 
 // Stub -- no scraper exists yet, this just stamps last_refreshed_date to
 // now. A real scraper would call this (or its own update) after actually
 // pulling fresh rates, not before.
-apiRouter.post("/data-sources/fd/refresh", async (_req, res, next) => {
+apiRouter.post("/fd-data-sources/:id/refresh", async (req, res) => {
   try {
-    await refreshFdDataSource();
-    res.json(await getFdDataSource());
+    res.json(await refreshFdDataSource(Number(req.params.id)));
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to refresh FD data source" });
+  }
+});
+
+apiRouter.get("/fd-universe", async (_req, res, next) => {
+  try {
+    res.json({ rates: await listFdUniverse() });
   } catch (e) {
     next(e);
+  }
+});
+
+apiRouter.post("/fd-universe", async (req, res) => {
+  const parsed = addFdUniverseRateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await addFdUniverseRate(
+      parsed.data.bank_id,
+      parsed.data.tenure_start_days,
+      parsed.data.tenure_end_days,
+      parsed.data.rate_pct
+    );
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to add FD rate" });
+  }
+});
+
+apiRouter.put("/fd-universe/:id", async (req, res) => {
+  const parsed = fdUniverseRateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await updateFdUniverseRate(
+      Number(req.params.id),
+      parsed.data.tenure_start_days,
+      parsed.data.tenure_end_days,
+      parsed.data.rate_pct
+    );
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update FD rate" });
+  }
+});
+
+apiRouter.delete("/fd-universe/:id", async (req, res) => {
+  try {
+    await removeFdUniverseRate(Number(req.params.id));
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to delete FD rate" });
   }
 });
 
@@ -629,13 +699,18 @@ apiRouter.get("/data-sources/mf", async (_req, res, next) => {
 });
 
 apiRouter.put("/data-sources/mf", async (req, res) => {
-  const parsed = dataSourceUriSchema.safeParse(req.body);
+  const parsed = mfDataSourceSchema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.flatten() });
     return;
   }
   try {
-    await updateMfDataSourceUri(parsed.data.source_uri);
+    await updateMfDataSource(
+      parsed.data.name,
+      parsed.data.source_uri,
+      parsed.data.alt_uri,
+      parsed.data.refresh_cadence_days
+    );
     res.json({ ok: true });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update MF source" });

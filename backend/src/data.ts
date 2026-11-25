@@ -598,9 +598,11 @@ export async function updateBank(id: number, name: string, type: BankType): Prom
 }
 
 export async function removeBank(id: number): Promise<void> {
-  const { rows: rateRows } = await pool.query(`SELECT 1 FROM fd_banks WHERE bank_id = $1`, [id]);
-  if (rateRows.length > 0) {
-    throw new Error("Cannot delete this bank -- it still has FD rates on file. Remove those first.");
+  const { rows: sourceRows } = await pool.query(`SELECT 1 FROM fd_data_source WHERE bank_id = $1`, [
+    id,
+  ]);
+  if (sourceRows.length > 0) {
+    throw new Error("Cannot delete this bank -- it still has a data source on file. Remove that first.");
   }
   const { rows: profileRows } = await pool.query(
     `SELECT 1 FROM investor_profile_banks WHERE bank_id = $1`,
@@ -613,106 +615,220 @@ export async function removeBank(id: number): Promise<void> {
   if (rowCount === 0) throw new Error(`No bank with id ${id}`);
 }
 
-export type FdRateRow = {
+// --- fd_data_source: one row per bank (migration 017) ---
+
+export type FdDataSourceRow = {
   id: number;
   bank_id: number;
   bank_name: string;
   bank_type: BankType;
-  tenure_months: number;
-  rate_pct: string;
+  name: string | null;
+  source_uri: string;
+  alt_uri: string | null;
+  last_refreshed_date: string | null;
+  refresh_cadence_days: number;
 };
 
-export async function listFdRates(): Promise<FdRateRow[]> {
-  const { rows } = await pool.query<FdRateRow>(
-    `SELECT fb.id, fb.bank_id, b.name AS bank_name, b.type AS bank_type,
-            fb.tenure_months, fb.rate_pct
-     FROM fd_banks fb
-     JOIN banks b ON b.id = fb.bank_id
-     ORDER BY b.name, fb.tenure_months`
+export async function listFdDataSources(): Promise<FdDataSourceRow[]> {
+  const { rows } = await pool.query<FdDataSourceRow>(
+    `SELECT fds.id, fds.bank_id, b.name AS bank_name, b.type AS bank_type,
+            fds.name, fds.source_uri, fds.alt_uri,
+            to_char(fds.last_refreshed_date, 'YYYY-MM-DD') AS last_refreshed_date,
+            fds.refresh_cadence_days
+     FROM fd_data_source fds
+     JOIN banks b ON b.id = fds.bank_id
+     ORDER BY b.name`
   );
   return rows;
 }
 
-export async function addFdRate(
+export async function addFdDataSource(
   bankId: number,
-  tenureMonths: number,
-  ratePct: number
+  name: string | null,
+  sourceUri: string,
+  altUri: string | null,
+  refreshCadenceDays: number
 ): Promise<void> {
   try {
     await pool.query(
-      `INSERT INTO fd_banks (bank_id, tenure_months, rate_pct) VALUES ($1, $2, $3)`,
-      [bankId, tenureMonths, ratePct]
+      `INSERT INTO fd_data_source (bank_id, name, source_uri, alt_uri, refresh_cadence_days)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [bankId, name, sourceUri, altUri, refreshCadenceDays]
     );
   } catch (err) {
-    // 23505 = unique_violation (bank_id, tenure_months) -- a predictable
-    // user error (re-adding a tenure that already exists), not a real
-    // failure, so it gets a clear message instead of a raw 500.
+    // 23505 = unique_violation (bank_id) -- this bank already has a source.
     if ((err as { code?: string }).code === "23505") {
+      throw new Error("This bank already has a data source -- edit it instead of adding a duplicate.");
+    }
+    throw err;
+  }
+}
+
+export async function updateFdDataSource(
+  id: number,
+  name: string | null,
+  sourceUri: string,
+  altUri: string | null,
+  refreshCadenceDays: number
+): Promise<void> {
+  const { rowCount } = await pool.query(
+    `UPDATE fd_data_source SET name = $1, source_uri = $2, alt_uri = $3, refresh_cadence_days = $4
+     WHERE id = $5`,
+    [name, sourceUri, altUri, refreshCadenceDays, id]
+  );
+  if (rowCount === 0) throw new Error(`No FD data source with id ${id}`);
+}
+
+export async function removeFdDataSource(id: number): Promise<void> {
+  const { rows } = await pool.query(`SELECT 1 FROM fd_universe WHERE data_source_id = $1`, [id]);
+  if (rows.length > 0) {
+    throw new Error("Cannot delete this data source -- it still has FD rates on file. Remove those first.");
+  }
+  const { rowCount } = await pool.query(`DELETE FROM fd_data_source WHERE id = $1`, [id]);
+  if (rowCount === 0) throw new Error(`No FD data source with id ${id}`);
+}
+
+/** No scraper exists yet -- this only stamps the refresh date. Once a real
+ *  scraper is built, it calls this (or its own update) after actually
+ *  pulling fresh rates, not before. */
+export async function refreshFdDataSource(id: number): Promise<FdDataSourceRow> {
+  await pool.query(`UPDATE fd_data_source SET last_refreshed_date = NOW()::date WHERE id = $1`, [id]);
+  const { rows } = await pool.query<FdDataSourceRow>(
+    `SELECT fds.id, fds.bank_id, b.name AS bank_name, b.type AS bank_type,
+            fds.name, fds.source_uri, fds.alt_uri,
+            to_char(fds.last_refreshed_date, 'YYYY-MM-DD') AS last_refreshed_date,
+            fds.refresh_cadence_days
+     FROM fd_data_source fds
+     JOIN banks b ON b.id = fds.bank_id
+     WHERE fds.id = $1`,
+    [id]
+  );
+  if (rows.length === 0) throw new Error(`No FD data source with id ${id}`);
+  return rows[0];
+}
+
+// --- fd_universe: tenure-range FD rates, keyed by data source (migration 017) ---
+
+export type FdUniverseRow = {
+  id: number;
+  data_source_id: number;
+  bank_id: number;
+  bank_name: string;
+  bank_type: BankType;
+  tenure_start_days: number;
+  tenure_end_days: number;
+  rate_pct: string;
+};
+
+export async function listFdUniverse(): Promise<FdUniverseRow[]> {
+  const { rows } = await pool.query<FdUniverseRow>(
+    `SELECT fu.id, fu.data_source_id, fds.bank_id, b.name AS bank_name, b.type AS bank_type,
+            fu.tenure_start_days, fu.tenure_end_days, fu.rate_pct
+     FROM fd_universe fu
+     JOIN fd_data_source fds ON fds.id = fu.data_source_id
+     JOIN banks b ON b.id = fds.bank_id
+     ORDER BY b.name, fu.tenure_start_days`
+  );
+  return rows;
+}
+
+async function resolveFdDataSourceId(bankId: number): Promise<number> {
+  const { rows } = await pool.query<{ id: number }>(
+    `SELECT id FROM fd_data_source WHERE bank_id = $1`,
+    [bankId]
+  );
+  if (rows.length === 0) {
+    throw new Error("This bank has no configured data source yet -- add one first.");
+  }
+  return rows[0].id;
+}
+
+export async function addFdUniverseRate(
+  bankId: number,
+  tenureStartDays: number,
+  tenureEndDays: number,
+  ratePct: number
+): Promise<void> {
+  const dataSourceId = await resolveFdDataSourceId(bankId);
+  try {
+    await pool.query(
+      `INSERT INTO fd_universe (data_source_id, tenure_start_days, tenure_end_days, rate_pct)
+       VALUES ($1, $2, $3, $4)`,
+      [dataSourceId, tenureStartDays, tenureEndDays, ratePct]
+    );
+  } catch (err) {
+    // 23P01 = exclusion_violation -- this range overlaps an existing one
+    // for this bank, which would make "which band does X days fall into"
+    // ambiguous.
+    if ((err as { code?: string }).code === "23P01") {
       throw new Error(
-        `This bank already has a rate for ${tenureMonths}-month tenure -- edit it instead of adding a duplicate.`
+        "This tenure range overlaps with an existing one for this bank -- adjust the range or edit the existing entry instead."
       );
     }
     throw err;
   }
 }
 
-export async function updateFdRate(
+export async function updateFdUniverseRate(
   id: number,
-  tenureMonths: number,
+  tenureStartDays: number,
+  tenureEndDays: number,
   ratePct: number
 ): Promise<void> {
-  const { rowCount } = await pool.query(
-    `UPDATE fd_banks SET tenure_months = $1, rate_pct = $2 WHERE id = $3`,
-    [tenureMonths, ratePct, id]
-  );
-  if (rowCount === 0) throw new Error(`No FD rate row with id ${id}`);
+  try {
+    const { rowCount } = await pool.query(
+      `UPDATE fd_universe SET tenure_start_days = $1, tenure_end_days = $2, rate_pct = $3
+       WHERE id = $4`,
+      [tenureStartDays, tenureEndDays, ratePct, id]
+    );
+    if (rowCount === 0) throw new Error(`No FD universe row with id ${id}`);
+  } catch (err) {
+    if ((err as { code?: string }).code === "23P01") {
+      throw new Error(
+        "This tenure range overlaps with an existing one for this bank -- adjust the range instead."
+      );
+    }
+    throw err;
+  }
 }
 
-export async function removeFdRate(id: number): Promise<void> {
-  const { rowCount } = await pool.query(`DELETE FROM fd_banks WHERE id = $1`, [id]);
-  if (rowCount === 0) throw new Error(`No FD rate row with id ${id}`);
+export async function removeFdUniverseRate(id: number): Promise<void> {
+  const { rowCount } = await pool.query(`DELETE FROM fd_universe WHERE id = $1`, [id]);
+  if (rowCount === 0) throw new Error(`No FD universe row with id ${id}`);
 }
 
-export type DataSourceRow = {
+// --- mf_data_source: true global singleton (migration 015 + 017) ---
+
+export type MfDataSourceRow = {
   id: number;
+  name: string | null;
   source_uri: string | null;
+  alt_uri: string | null;
   last_refreshed_date: string | null;
+  refresh_cadence_days: number;
 };
 
-/** fd_data_source/mf_data_source are quasi-singletons (one seeded row,
- *  id=1) -- see migration 015. No "does a row exist yet" branch needed. */
-export async function getFdDataSource(): Promise<DataSourceRow> {
-  // to_char avoids node-postgres handing back a JS Date for the DATE
-  // column, which would serialize as a full ISO timestamp instead of
-  // a plain YYYY-MM-DD string.
-  const { rows } = await pool.query<DataSourceRow>(
-    `SELECT id, source_uri, to_char(last_refreshed_date, 'YYYY-MM-DD') AS last_refreshed_date
-     FROM fd_data_source WHERE id = 1`
-  );
-  return rows[0];
-}
-
-export async function updateFdDataSourceUri(sourceUri: string): Promise<void> {
-  await pool.query(`UPDATE fd_data_source SET source_uri = $1 WHERE id = 1`, [sourceUri]);
-}
-
-/** No scraper exists yet -- this only stamps the refresh date. Once a real
- *  scraper is built, it calls this (or its own update) after actually
- *  pulling fresh rates, not before. */
-export async function refreshFdDataSource(): Promise<void> {
-  await pool.query(`UPDATE fd_data_source SET last_refreshed_date = NOW()::date WHERE id = 1`);
-}
-
-export async function getMfDataSource(): Promise<DataSourceRow> {
-  const { rows } = await pool.query<DataSourceRow>(
-    `SELECT id, source_uri, to_char(last_refreshed_date, 'YYYY-MM-DD') AS last_refreshed_date
+export async function getMfDataSource(): Promise<MfDataSourceRow> {
+  const { rows } = await pool.query<MfDataSourceRow>(
+    `SELECT id, name, source_uri, alt_uri,
+            to_char(last_refreshed_date, 'YYYY-MM-DD') AS last_refreshed_date,
+            refresh_cadence_days
      FROM mf_data_source WHERE id = 1`
   );
   return rows[0];
 }
 
-export async function updateMfDataSourceUri(sourceUri: string): Promise<void> {
-  await pool.query(`UPDATE mf_data_source SET source_uri = $1 WHERE id = 1`, [sourceUri]);
+export async function updateMfDataSource(
+  name: string | null,
+  sourceUri: string,
+  altUri: string | null,
+  refreshCadenceDays: number
+): Promise<void> {
+  await pool.query(
+    `UPDATE mf_data_source SET name = $1, source_uri = $2, alt_uri = $3, refresh_cadence_days = $4
+     WHERE id = 1`,
+    [name, sourceUri, altUri, refreshCadenceDays]
+  );
 }
 
 export async function refreshMfDataSource(): Promise<void> {
