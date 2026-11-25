@@ -16,6 +16,7 @@ import {
   filterLumps,
   getAgentRun,
   getAgentRunStats,
+  getFdDataSourceById,
   getMfDataSource,
   linkPendingActionsToRun,
   listAgentRuns,
@@ -33,7 +34,6 @@ import {
   loadLumpSumOutgoes,
   loadSettings,
   loadSwpPlans,
-  refreshFdDataSource,
   refreshMfDataSource,
   rejectPendingAction,
   removeBank,
@@ -42,6 +42,7 @@ import {
   removeInvestorProfile,
   removeLlmModel,
   setBanksForProfile,
+  stageFdRateScrapeProposal,
   updateBank,
   updateFdDataSource,
   updateFdUniverseRate,
@@ -50,6 +51,14 @@ import {
   type PendingActionStatus,
 } from "../data.js";
 import { pool } from "../db.js";
+import { extractFdRates } from "../fd-scraper/extract.js";
+import {
+  captureFdPageScreenshot,
+  FdPageFetchError,
+  fetchFdRatesTextViaBrowser,
+  fetchFdSourceContent,
+} from "../fd-scraper/fetch-page.js";
+import { checkRatesGroundedInSource, FdRateValidationError, validateExtractedFdRates } from "../fd-scraper/validate.js";
 import { estimateCostUsd, listVendors } from "../llm/registry.js";
 import { buildProjection } from "../projection.js";
 
@@ -490,6 +499,9 @@ const fdDataSourceSchema = z.object({
   source_uri: z.string().trim().min(1),
   alt_uri: z.string().trim().min(1).nullable().optional().default(null),
   refresh_cadence_days: z.number().int().positive().optional().default(60),
+  // Text of the tab/button to click before the review screenshot -- see
+  // migration 019. Only affects the screenshot, not extraction.
+  maturity_tab_label: z.string().trim().min(1).nullable().optional().default(null),
 });
 
 const addFdDataSourceSchema = fdDataSourceSchema.extend({
@@ -587,7 +599,8 @@ apiRouter.post("/fd-data-sources", async (req, res) => {
       parsed.data.name,
       parsed.data.source_uri,
       parsed.data.alt_uri,
-      parsed.data.refresh_cadence_days
+      parsed.data.refresh_cadence_days,
+      parsed.data.maturity_tab_label
     );
     res.json({ ok: true });
   } catch (e) {
@@ -607,7 +620,8 @@ apiRouter.put("/fd-data-sources/:id", async (req, res) => {
       parsed.data.name,
       parsed.data.source_uri,
       parsed.data.alt_uri,
-      parsed.data.refresh_cadence_days
+      parsed.data.refresh_cadence_days,
+      parsed.data.maturity_tab_label
     );
     res.json({ ok: true });
   } catch (e) {
@@ -624,12 +638,74 @@ apiRouter.delete("/fd-data-sources/:id", async (req, res) => {
   }
 });
 
-// Stub -- no scraper exists yet, this just stamps last_refreshed_date to
-// now. A real scraper would call this (or its own update) after actually
-// pulling fresh rates, not before.
+// Runs the real scrape pipeline: fetch the bank's page (+ screenshot) ->
+// LLM structured extraction -> pre-DB validation -> stage as a pending
+// action. Nothing is written to fd_universe here, and last_refreshed_date
+// is NOT touched -- that only happens on approval (see
+// stageFdRateScrapeProposal/applyFdRateScrape in data.ts), so a rejected
+// or failed scrape never looks like a successful refresh.
 apiRouter.post("/fd-data-sources/:id/refresh", async (req, res) => {
+  const id = Number(req.params.id);
   try {
-    res.json(await refreshFdDataSource(Number(req.params.id)));
+    const source = await getFdDataSourceById(id);
+    if (!source) {
+      res.status(404).json({ error: `No FD data source with id ${id}` });
+      return;
+    }
+
+    // Plain fetch first (no browser, skips the WAF path entirely) -- it's
+    // sufficient for most banks tested so far (HDFC/SBI/HSBC/Bajaj), and
+    // handles PDF sources (e.g. Utkarsh) too. Falls back to a real browser
+    // render (with fingerprint masking, same as the screenshot step) if
+    // the plain fetch is blocked outright (e.g. Mahindra's 403), yielded
+    // no usable rate table, or yielded a rate table that passed every
+    // plausibility/overlap check but was fabricated -- confirmed for real
+    // on Suryoday, whose fetched text had none of the 17 rates Claude
+    // confidently returned for it (likely pattern-matching on general FD
+    // knowledge rather than reading the given text; see
+    // checkRatesGroundedInSource in validate.ts). Not attempted for a PDF
+    // source, since a browser render has no equivalent for "the PDF
+    // itself was unreachable," and grounding can't run on PDF bytes.
+    let rates;
+    let fetchedPdf = false;
+    let pdfBytes: Buffer | null = null;
+    try {
+      const content = await fetchFdSourceContent(source.source_uri);
+      fetchedPdf = content.kind === "pdf";
+      if (content.kind === "pdf") {
+        pdfBytes = content.data;
+      }
+      rates = await extractFdRates(content);
+      validateExtractedFdRates(rates);
+      // Mechanical anti-fabrication check (see validate.ts) -- not
+      // applicable to PDF content, which isn't plain text to search.
+      if (content.kind === "text") {
+        checkRatesGroundedInSource(rates, content.text);
+      }
+    } catch (err) {
+      const fallbackEligible = (err instanceof FdPageFetchError || err instanceof FdRateValidationError) && !fetchedPdf;
+      if (!fallbackEligible) {
+        throw err;
+      }
+      const renderedText = await fetchFdRatesTextViaBrowser(source.source_uri, source.maturity_tab_label);
+      rates = await extractFdRates({ kind: "text", text: renderedText });
+      validateExtractedFdRates(rates);
+      checkRatesGroundedInSource(rates, renderedText);
+    }
+
+    // The review artifact is normally a Playwright screenshot -- but
+    // Chromium treats direct navigation to a PDF URL as a download, not a
+    // page to render (confirmed on Utkarsh: page.goto throws "Download is
+    // starting"), so screenshotting doesn't apply to a PDF source anyway.
+    // For those, reuse the PDF bytes already fetched for extraction as the
+    // review artifact instead -- the reviewer sees the literal document
+    // Claude read, which is strictly better than a screenshot of it would
+    // have been.
+    const screenshotDataUri = pdfBytes
+      ? `data:application/pdf;base64,${pdfBytes.toString("base64")}`
+      : await captureFdPageScreenshot(source.source_uri, source.maturity_tab_label);
+    const pendingActionId = await stageFdRateScrapeProposal(id, rates, screenshotDataUri);
+    res.json({ pending_action_id: pendingActionId, status: "pending", rate_count: rates.length });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to refresh FD data source" });
   }

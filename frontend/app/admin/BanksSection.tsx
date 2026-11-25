@@ -5,12 +5,15 @@ import {
   addBanks,
   addFdDataSource,
   addFdUniverseRate,
+  approveAction,
   BANK_TYPE_LABELS,
   fetchBanks,
   fetchFdDataSources,
   fetchFdUniverse,
+  fetchPendingActions,
   isInsured,
   refreshFdDataSource,
+  rejectAction,
   removeBank,
   removeFdDataSource,
   removeFdUniverseRate,
@@ -19,8 +22,13 @@ import {
   type Bank,
   type BankType,
   type FdDataSource,
+  type FdRateScrapeAfterSummary,
+  type FdRateScrapeBeforeSummary,
   type FdUniverseRate,
+  type PendingAction,
 } from "@/lib/api";
+
+const FD_SCRAPE_TOOL_NAME = "propose_fd_rate_scrape";
 
 const BANK_TYPE_OPTIONS: BankType[] = ["large_bank", "small_bank", "nbfc"];
 const STALE_AFTER_DAYS = 60;
@@ -125,6 +133,7 @@ function FdDataSourceRow({
   onSave,
   onRemove,
   onRefresh,
+  refreshing,
 }: {
   source: FdDataSource;
   onSave: (
@@ -132,16 +141,19 @@ function FdDataSourceRow({
     name: string | null,
     sourceUri: string,
     altUri: string | null,
-    refreshCadenceDays: number
+    refreshCadenceDays: number,
+    maturityTabLabel: string | null
   ) => Promise<void>;
   onRemove: (id: number) => void;
   onRefresh: (id: number) => void;
+  refreshing: boolean;
 }) {
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(source.name ?? "");
   const [sourceUri, setSourceUri] = useState(source.source_uri);
   const [altUri, setAltUri] = useState(source.alt_uri ?? "");
   const [cadence, setCadence] = useState(String(source.refresh_cadence_days));
+  const [tabLabel, setTabLabel] = useState(source.maturity_tab_label ?? "");
 
   const days = daysSince(source.last_refreshed_date);
   const stale = days === null || days >= source.refresh_cadence_days;
@@ -160,15 +172,19 @@ function FdDataSourceRow({
             : "Never"}
         </td>
         <td className="px-3 py-2">{source.refresh_cadence_days}</td>
+        <td className="px-3 py-2 text-zinc-500 dark:text-zinc-400">
+          {source.maturity_tab_label ?? "—"}
+        </td>
         <td className="px-3 py-2 text-right">
           <button
             type="button"
+            disabled={refreshing}
             onClick={() => onRefresh(source.id)}
-            className={`px-2 py-1 text-xs font-medium hover:underline ${
+            className={`px-2 py-1 text-xs font-medium hover:underline disabled:opacity-60 ${
               stale ? "text-amber-700 dark:text-amber-400" : "text-zinc-600 dark:text-zinc-400"
             }`}
           >
-            Refresh
+            {refreshing ? "Scraping…" : "Refresh"}
           </button>
           <button
             type="button"
@@ -222,11 +238,19 @@ function FdDataSourceRow({
           className="w-20 rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-900"
         />
       </td>
+      <td className="px-3 py-2">
+        <input
+          value={tabLabel}
+          onChange={(e) => setTabLabel(e.target.value)}
+          placeholder="e.g. Maturity"
+          className="w-full rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-900"
+        />
+      </td>
       <td className="px-3 py-2 text-right">
         <button
           type="button"
           onClick={async () => {
-            await onSave(source.id, name || null, sourceUri, altUri || null, Number(cadence));
+            await onSave(source.id, name || null, sourceUri, altUri || null, Number(cadence), tabLabel || null);
             setEditing(false);
           }}
           className="px-2 py-1 text-xs font-medium text-zinc-900 hover:underline dark:text-zinc-100"
@@ -240,6 +264,7 @@ function FdDataSourceRow({
             setSourceUri(source.source_uri);
             setAltUri(source.alt_uri ?? "");
             setCadence(String(source.refresh_cadence_days));
+            setTabLabel(source.maturity_tab_label ?? "");
             setEditing(false);
           }}
           className="ml-2 px-2 py-1 text-xs font-medium text-zinc-500 hover:underline dark:text-zinc-400"
@@ -267,6 +292,7 @@ export function BanksSection() {
   const [sourceUri, setSourceUri] = useState("");
   const [sourceAltUri, setSourceAltUri] = useState("");
   const [sourceCadence, setSourceCadence] = useState("60");
+  const [sourceTabLabel, setSourceTabLabel] = useState("");
   const [addingSource, setAddingSource] = useState(false);
 
   const [rateBankId, setRateBankId] = useState<number | "">("");
@@ -275,16 +301,22 @@ export function BanksSection() {
   const [rateValue, setRateValue] = useState("");
   const [addingRate, setAddingRate] = useState(false);
 
+  const [pendingScrapes, setPendingScrapes] = useState<PendingAction[]>([]);
+  const [refreshingSourceId, setRefreshingSourceId] = useState<number | null>(null);
+  const [decidingScrapeId, setDecidingScrapeId] = useState<number | null>(null);
+
   const load = useCallback(async () => {
     try {
-      const [bankRows, sourceRows, rateRows] = await Promise.all([
+      const [bankRows, sourceRows, rateRows, actionRows] = await Promise.all([
         fetchBanks(),
         fetchFdDataSources(),
         fetchFdUniverse(),
+        fetchPendingActions("pending"),
       ]);
       setBanks(bankRows);
       setSources(sourceRows);
       setRates(rateRows);
+      setPendingScrapes(actionRows.filter((a) => a.tool_name === FD_SCRAPE_TOOL_NAME));
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load banks");
     } finally {
@@ -342,12 +374,14 @@ export function BanksSection() {
         sourceName || null,
         sourceUri,
         sourceAltUri || null,
-        Number(sourceCadence)
+        Number(sourceCadence),
+        sourceTabLabel || null
       );
       setSourceName("");
       setSourceUri("");
       setSourceAltUri("");
       setSourceCadence("60");
+      setSourceTabLabel("");
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Add FD data source failed");
@@ -361,11 +395,12 @@ export function BanksSection() {
     name: string | null,
     uri: string,
     altUri: string | null,
-    cadence: number
+    cadence: number,
+    maturityTabLabel: string | null
   ) => {
     setError(null);
     try {
-      await updateFdDataSource(id, name, uri, altUri, cadence);
+      await updateFdDataSource(id, name, uri, altUri, cadence, maturityTabLabel);
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Update failed");
@@ -384,11 +419,40 @@ export function BanksSection() {
 
   const handleRefreshSource = async (id: number) => {
     setError(null);
+    setRefreshingSourceId(id);
     try {
       await refreshFdDataSource(id);
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Refresh failed");
+    } finally {
+      setRefreshingSourceId(null);
+    }
+  };
+
+  const handleApproveScrape = async (id: number) => {
+    setError(null);
+    setDecidingScrapeId(id);
+    try {
+      await approveAction(id);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Approve failed");
+    } finally {
+      setDecidingScrapeId(null);
+    }
+  };
+
+  const handleRejectScrape = async (id: number) => {
+    setError(null);
+    setDecidingScrapeId(id);
+    try {
+      await rejectAction(id);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Reject failed");
+    } finally {
+      setDecidingScrapeId(null);
     }
   };
 
@@ -512,8 +576,9 @@ export function BanksSection() {
 
       <h3 className="mt-6 text-sm font-semibold text-zinc-900 dark:text-zinc-100">FD data sources</h3>
       <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-        One source per bank -- where its FD rates get scraped from. No scraper is wired up yet;
-        "Refresh" just stamps today's date. A bank needs a source here before it can have rates below.
+        One source per bank -- where its FD rates get scraped from. Refresh fetches the page,
+        extracts rates via the LLM, and stages them for review below -- nothing is written until
+        approved. A bank needs a source here before it can have rates below.
       </p>
       <div className="mt-2 overflow-x-auto rounded-xl border border-zinc-200 dark:border-zinc-800">
         <table className="min-w-full divide-y divide-zinc-200 text-sm dark:divide-zinc-800">
@@ -530,13 +595,16 @@ export function BanksSection() {
               <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
                 Cadence (days)
               </th>
+              <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
+                Maturity tab
+              </th>
               <th className="px-3 py-2 text-right font-medium text-zinc-600 dark:text-zinc-400" />
             </tr>
           </thead>
           <tbody className="divide-y divide-zinc-100 bg-white dark:divide-zinc-800 dark:bg-zinc-950">
             {sources.length === 0 && (
               <tr>
-                <td colSpan={6} className="px-3 py-4 text-center text-zinc-400 dark:text-zinc-500">
+                <td colSpan={7} className="px-3 py-4 text-center text-zinc-400 dark:text-zinc-500">
                   No data sources yet.
                 </td>
               </tr>
@@ -548,13 +616,14 @@ export function BanksSection() {
                 onSave={handleSaveSource}
                 onRemove={handleRemoveSource}
                 onRefresh={handleRefreshSource}
+                refreshing={refreshingSourceId === s.id}
               />
             ))}
           </tbody>
         </table>
       </div>
 
-      <form onSubmit={handleAddSource} className="mt-3 grid gap-3 sm:grid-cols-5 sm:items-end">
+      <form onSubmit={handleAddSource} className="mt-3 grid gap-3 sm:grid-cols-6 sm:items-end">
         <label className="block">
           <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">Bank</span>
           <select
@@ -615,14 +684,130 @@ export function BanksSection() {
             className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
           />
         </label>
+        <label className="block">
+          <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
+            Maturity tab (optional)
+          </span>
+          <input
+            type="text"
+            value={sourceTabLabel}
+            onChange={(e) => setSourceTabLabel(e.target.value)}
+            placeholder="e.g. Maturity"
+            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+          />
+        </label>
         <button
           type="submit"
           disabled={addingSource}
-          className="rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-600 dark:text-zinc-200 dark:hover:bg-zinc-900 sm:col-span-5"
+          className="rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-600 dark:text-zinc-200 dark:hover:bg-zinc-900 sm:col-span-6"
         >
           {addingSource ? "Adding…" : "+ Add data source"}
         </button>
       </form>
+
+      {pendingScrapes.length > 0 && (
+        <div className="mt-6">
+          <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+            Pending scrape proposals
+          </h3>
+          <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+            A scrape found these rates but hasn't written anything yet -- compare against the
+            screenshot (exactly what was read) before approving.
+          </p>
+          <div className="mt-3 space-y-4">
+            {pendingScrapes.map((action) => {
+              const before = action.before_summary as FdRateScrapeBeforeSummary;
+              const after = action.after_summary as FdRateScrapeAfterSummary;
+              const dataSourceId = (action.proposed_input as { data_source_id: number }).data_source_id;
+              const bankName =
+                sources.find((s) => s.id === dataSourceId)?.bank_name ?? `data source ${dataSourceId}`;
+              const deciding = decidingScrapeId === action.id;
+              return (
+                <div
+                  key={action.id}
+                  className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm dark:border-amber-900 dark:bg-amber-950/40"
+                >
+                  <p className="font-medium text-amber-900 dark:text-amber-100">
+                    {bankName} -- {after.rates.length} rate band{after.rates.length === 1 ? "" : "s"} found
+                  </p>
+                  <div className="mt-2 grid gap-3 sm:grid-cols-2">
+                    <div>
+                      <p className="text-xs font-semibold text-amber-800 dark:text-amber-200">
+                        Current ({before.rates.length})
+                      </p>
+                      <ul className="mt-1 text-xs text-amber-800 dark:text-amber-200">
+                        {before.rates.length === 0 && <li>None on file</li>}
+                        {before.rates.map((r, i) => (
+                          <li key={i}>
+                            {r.tenure_start_days}–{r.tenure_end_days}d: {r.rate_pct}%
+                            {r.women_specific_rate_pct !== null && ` (women: ${r.women_specific_rate_pct}%)`}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div>
+                      <p className="text-xs font-semibold text-amber-800 dark:text-amber-200">
+                        Proposed ({after.rates.length})
+                      </p>
+                      <ul className="mt-1 text-xs text-amber-800 dark:text-amber-200">
+                        {after.rates.map((r, i) => (
+                          <li key={i}>
+                            {r.tenure_label ? `${r.tenure_label} (${r.tenure_start_days}–${r.tenure_end_days}d)` : `${r.tenure_start_days}–${r.tenure_end_days}d`}
+                            : {r.rate_pct}%
+                            {r.women_specific_rate_pct !== null && ` (women: ${r.women_specific_rate_pct}%)`}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                  <details className="mt-3">
+                    <summary className="cursor-pointer text-xs font-medium text-amber-800 dark:text-amber-200">
+                      {after.screenshot_data_uri.startsWith("data:application/pdf")
+                        ? "Show source PDF (exactly what the scraper read)"
+                        : "Show screenshot (exactly what the scraper read)"}
+                    </summary>
+                    {after.screenshot_data_uri.startsWith("data:application/pdf") ? (
+                      <embed
+                        src={after.screenshot_data_uri}
+                        type="application/pdf"
+                        className="mt-2 h-[600px] w-full rounded border border-amber-200 dark:border-amber-900"
+                      />
+                    ) : (
+                      // eslint-disable-next-line @next/next/no-img-element -- a base64 data URI, not an optimizable remote image
+                      <img
+                        src={after.screenshot_data_uri}
+                        alt={`${bankName} FD rates page screenshot`}
+                        className="mt-2 max-h-[600px] w-full rounded border border-amber-200 object-contain dark:border-amber-900"
+                      />
+                    )}
+                  </details>
+                  <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">
+                    Expires {new Date(action.expires_at).toLocaleString()}
+                  </p>
+                  <div className="mt-3 flex gap-2">
+                    <button
+                      type="button"
+                      disabled={deciding}
+                      onClick={() => handleApproveScrape(action.id)}
+                      className="rounded-md bg-amber-900 px-3 py-1 text-xs font-medium text-white hover:bg-amber-800 disabled:opacity-50 dark:bg-amber-100 dark:text-amber-900"
+                    >
+                      Approve
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deciding}
+                      onClick={() => handleRejectScrape(action.id)}
+                      className="rounded-md border border-amber-300 px-3 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-700 dark:text-amber-100 dark:hover:bg-amber-900/40"
+                    >
+                      Reject
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       <h3 className="mt-6 text-sm font-semibold text-zinc-900 dark:text-zinc-100">FD rates</h3>
       <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">

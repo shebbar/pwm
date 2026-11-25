@@ -260,8 +260,13 @@ export async function insertPendingAction(input: {
   proposedInput: unknown;
   beforeSummary: unknown;
   afterSummary: unknown;
+  /** Overrides the default 30-minute TTL -- the default assumes a chat
+   *  session where approve/reject happens in the same sitting, which
+   *  doesn't fit every proposal kind (e.g. an FD-scrape proposal she may
+   *  want to sit with and compare against the live page before deciding). */
+  ttlMinutes?: number;
 }): Promise<number> {
-  const expiresAt = new Date(Date.now() + PENDING_ACTION_TTL_MINUTES * 60_000);
+  const expiresAt = new Date(Date.now() + (input.ttlMinutes ?? PENDING_ACTION_TTL_MINUTES) * 60_000);
   const { rows } = await pool.query<{ id: number }>(
     `INSERT INTO pending_actions (tool_name, proposed_input, before_summary, after_summary, expires_at)
      VALUES ($1, $2, $3, $4, $5) RETURNING id`,
@@ -323,6 +328,7 @@ const APPLY_BY_TOOL_NAME: Record<
 > = {
   propose_update_assumption: (input, db) => updateAssumption(input, db),
   propose_add_expense: (input, db) => addExpense(input, db),
+  propose_fd_rate_scrape: (input, db) => applyFdRateScrape(input, db),
 };
 
 /** Shared by approve/reject: locks the row, lazily expires it if its TTL
@@ -627,19 +633,31 @@ export type FdDataSourceRow = {
   alt_uri: string | null;
   last_refreshed_date: string | null;
   refresh_cadence_days: number;
+  /** Text of the tab/button to click (e.g. "Maturity", "Cumulative")
+   *  before taking the review screenshot -- see migration 019. Null when
+   *  the page has no payout-frequency tabs. Only affects the screenshot;
+   *  extraction always reads the full page text regardless. */
+  maturity_tab_label: string | null;
 };
 
+const FD_DATA_SOURCE_SELECT = `
+  SELECT fds.id, fds.bank_id, b.name AS bank_name, b.type AS bank_type,
+         fds.name, fds.source_uri, fds.alt_uri,
+         to_char(fds.last_refreshed_date, 'YYYY-MM-DD') AS last_refreshed_date,
+         fds.refresh_cadence_days, fds.maturity_tab_label
+  FROM fd_data_source fds
+  JOIN banks b ON b.id = fds.bank_id`;
+
 export async function listFdDataSources(): Promise<FdDataSourceRow[]> {
-  const { rows } = await pool.query<FdDataSourceRow>(
-    `SELECT fds.id, fds.bank_id, b.name AS bank_name, b.type AS bank_type,
-            fds.name, fds.source_uri, fds.alt_uri,
-            to_char(fds.last_refreshed_date, 'YYYY-MM-DD') AS last_refreshed_date,
-            fds.refresh_cadence_days
-     FROM fd_data_source fds
-     JOIN banks b ON b.id = fds.bank_id
-     ORDER BY b.name`
-  );
+  const { rows } = await pool.query<FdDataSourceRow>(`${FD_DATA_SOURCE_SELECT} ORDER BY b.name`);
   return rows;
+}
+
+export async function getFdDataSourceById(id: number): Promise<FdDataSourceRow | null> {
+  const { rows } = await pool.query<FdDataSourceRow>(`${FD_DATA_SOURCE_SELECT} WHERE fds.id = $1`, [
+    id,
+  ]);
+  return rows[0] ?? null;
 }
 
 export async function addFdDataSource(
@@ -647,13 +665,14 @@ export async function addFdDataSource(
   name: string | null,
   sourceUri: string,
   altUri: string | null,
-  refreshCadenceDays: number
+  refreshCadenceDays: number,
+  maturityTabLabel: string | null
 ): Promise<void> {
   try {
     await pool.query(
-      `INSERT INTO fd_data_source (bank_id, name, source_uri, alt_uri, refresh_cadence_days)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [bankId, name, sourceUri, altUri, refreshCadenceDays]
+      `INSERT INTO fd_data_source (bank_id, name, source_uri, alt_uri, refresh_cadence_days, maturity_tab_label)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [bankId, name, sourceUri, altUri, refreshCadenceDays, maturityTabLabel]
     );
   } catch (err) {
     // 23505 = unique_violation (bank_id) -- this bank already has a source.
@@ -669,12 +688,14 @@ export async function updateFdDataSource(
   name: string | null,
   sourceUri: string,
   altUri: string | null,
-  refreshCadenceDays: number
+  refreshCadenceDays: number,
+  maturityTabLabel: string | null
 ): Promise<void> {
   const { rowCount } = await pool.query(
-    `UPDATE fd_data_source SET name = $1, source_uri = $2, alt_uri = $3, refresh_cadence_days = $4
-     WHERE id = $5`,
-    [name, sourceUri, altUri, refreshCadenceDays, id]
+    `UPDATE fd_data_source SET name = $1, source_uri = $2, alt_uri = $3, refresh_cadence_days = $4,
+            maturity_tab_label = $5
+     WHERE id = $6`,
+    [name, sourceUri, altUri, refreshCadenceDays, maturityTabLabel, id]
   );
   if (rowCount === 0) throw new Error(`No FD data source with id ${id}`);
 }
@@ -686,25 +707,6 @@ export async function removeFdDataSource(id: number): Promise<void> {
   }
   const { rowCount } = await pool.query(`DELETE FROM fd_data_source WHERE id = $1`, [id]);
   if (rowCount === 0) throw new Error(`No FD data source with id ${id}`);
-}
-
-/** No scraper exists yet -- this only stamps the refresh date. Once a real
- *  scraper is built, it calls this (or its own update) after actually
- *  pulling fresh rates, not before. */
-export async function refreshFdDataSource(id: number): Promise<FdDataSourceRow> {
-  await pool.query(`UPDATE fd_data_source SET last_refreshed_date = NOW()::date WHERE id = $1`, [id]);
-  const { rows } = await pool.query<FdDataSourceRow>(
-    `SELECT fds.id, fds.bank_id, b.name AS bank_name, b.type AS bank_type,
-            fds.name, fds.source_uri, fds.alt_uri,
-            to_char(fds.last_refreshed_date, 'YYYY-MM-DD') AS last_refreshed_date,
-            fds.refresh_cadence_days
-     FROM fd_data_source fds
-     JOIN banks b ON b.id = fds.bank_id
-     WHERE fds.id = $1`,
-    [id]
-  );
-  if (rows.length === 0) throw new Error(`No FD data source with id ${id}`);
-  return rows[0];
 }
 
 // --- fd_universe: tenure-range FD rates, keyed by data source (migration 017) ---
@@ -795,6 +797,78 @@ export async function updateFdUniverseRate(
 export async function removeFdUniverseRate(id: number): Promise<void> {
   const { rowCount } = await pool.query(`DELETE FROM fd_universe WHERE id = $1`, [id]);
   if (rowCount === 0) throw new Error(`No FD universe row with id ${id}`);
+}
+
+type FdRateScrapeRate = {
+  tenure_start_days: number;
+  tenure_end_days: number;
+  // Only present on freshly-scraped rows (see extract.ts) -- review-display
+  // only, never written to fd_universe, so already-committed rows snapshotted
+  // into before_summary won't have one.
+  tenure_label?: string;
+  rate_pct: number;
+  women_specific_rate_pct: number | null;
+};
+
+type FdRateScrapeProposal = {
+  data_source_id: number;
+  rates: FdRateScrapeRate[];
+};
+
+/** Approve handler for propose_fd_rate_scrape -- a full transactional
+ *  replace of this bank's fd_universe rows, same shape as
+ *  setBanksForProfile's replace-all pattern. A scrape represents the
+ *  bank's current full rate card, not an incremental diff, so replacing
+ *  rather than merging is correct here. last_refreshed_date is stamped
+ *  only on approval (actually pulling + accepting fresh rates), not at
+ *  scrape time -- a rejected proposal shouldn't look like a successful
+ *  refresh. */
+async function applyFdRateScrape(input: FdRateScrapeProposal, db: Queryable): Promise<void> {
+  await db.query(`DELETE FROM fd_universe WHERE data_source_id = $1`, [input.data_source_id]);
+  for (const rate of input.rates) {
+    await db.query(
+      `INSERT INTO fd_universe (data_source_id, tenure_start_days, tenure_end_days, rate_pct, women_specific_rate_pct)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [
+        input.data_source_id,
+        rate.tenure_start_days,
+        rate.tenure_end_days,
+        rate.rate_pct,
+        rate.women_specific_rate_pct,
+      ]
+    );
+  }
+  await db.query(`UPDATE fd_data_source SET last_refreshed_date = NOW()::date WHERE id = $1`, [
+    input.data_source_id,
+  ]);
+}
+
+/** Stages a scrape result as a pending action rather than writing it
+ *  directly -- "never trust a parsed number silently," same principle
+ *  used elsewhere in this app. before_summary snapshots the bank's
+ *  current fd_universe rows so the review UI can show a diff; after
+ *  _summary carries the proposed rates plus the screenshot captured at
+ *  scrape time, so she can visually confirm the extraction before
+ *  approving. 24-hour TTL (vs. the 30-minute default) -- this isn't a
+ *  "decide right now" chat proposal, she may want to sit with the
+ *  screenshot and compare it against the live page first. */
+export async function stageFdRateScrapeProposal(
+  dataSourceId: number,
+  rates: FdRateScrapeRate[],
+  screenshotDataUri: string
+): Promise<number> {
+  const { rows: existingRows } = await pool.query(
+    `SELECT tenure_start_days, tenure_end_days, rate_pct, women_specific_rate_pct
+     FROM fd_universe WHERE data_source_id = $1 ORDER BY tenure_start_days`,
+    [dataSourceId]
+  );
+  return insertPendingAction({
+    toolName: "propose_fd_rate_scrape",
+    proposedInput: { data_source_id: dataSourceId, rates },
+    beforeSummary: { rates: existingRows },
+    afterSummary: { rates, screenshot_data_uri: screenshotDataUri },
+    ttlMinutes: 24 * 60,
+  });
 }
 
 // --- mf_data_source: true global singleton (migration 015 + 017) ---

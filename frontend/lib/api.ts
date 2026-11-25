@@ -207,8 +207,12 @@ export type PendingAction = {
   agent_run_id: number | null;
   tool_name: string;
   proposed_input: unknown;
-  before_summary: ImpactSummary;
-  after_summary: ImpactSummary;
+  // Shape depends on tool_name -- ImpactSummary for propose_update_assumption
+  // /propose_add_expense, a rates+screenshot shape for propose_fd_rate_scrape.
+  // Each consumer casts to what it expects once it's filtered to the
+  // tool_name(s) it knows how to render.
+  before_summary: unknown;
+  after_summary: unknown;
   status: "pending" | "approved" | "rejected" | "expired";
   reason: string | null;
   decided_at: string | null;
@@ -216,6 +220,20 @@ export type PendingAction = {
   created_at: string;
   expires_at: string;
 };
+
+export type FdRateScrapeRate = {
+  tenure_start_days: number;
+  tenure_end_days: number;
+  // Only present on freshly-scraped (proposed) rows, not already-committed
+  // ones -- the page's own wording for this tenure bucket (e.g. "5 Years"),
+  // shown alongside the day range it's about to write.
+  tenure_label?: string;
+  rate_pct: number;
+  women_specific_rate_pct: number | null;
+};
+
+export type FdRateScrapeBeforeSummary = { rates: FdRateScrapeRate[] };
+export type FdRateScrapeAfterSummary = { rates: FdRateScrapeRate[]; screenshot_data_uri: string };
 
 // Baked into the JS bundle at build time (see docker-compose.yml /
 // frontend/Dockerfile) -- not a real secret once it's shipped to the
@@ -517,6 +535,7 @@ export type FdDataSource = {
   alt_uri: string | null;
   last_refreshed_date: string | null;
   refresh_cadence_days: number;
+  maturity_tab_label: string | null;
 };
 
 export async function fetchFdDataSources(): Promise<FdDataSource[]> {
@@ -531,7 +550,8 @@ export async function addFdDataSource(
   name: string | null,
   sourceUri: string,
   altUri: string | null,
-  refreshCadenceDays: number
+  refreshCadenceDays: number,
+  maturityTabLabel: string | null
 ): Promise<void> {
   const res = await fetch(`${apiBase()}/api/fd-data-sources`, {
     method: "POST",
@@ -542,6 +562,7 @@ export async function addFdDataSource(
       source_uri: sourceUri,
       alt_uri: altUri,
       refresh_cadence_days: refreshCadenceDays,
+      maturity_tab_label: maturityTabLabel,
     }),
   });
   if (!res.ok) {
@@ -557,7 +578,8 @@ export async function updateFdDataSource(
   name: string | null,
   sourceUri: string,
   altUri: string | null,
-  refreshCadenceDays: number
+  refreshCadenceDays: number,
+  maturityTabLabel: string | null
 ): Promise<void> {
   const res = await fetch(`${apiBase()}/api/fd-data-sources/${id}`, {
     method: "PUT",
@@ -567,6 +589,7 @@ export async function updateFdDataSource(
       source_uri: sourceUri,
       alt_uri: altUri,
       refresh_cadence_days: refreshCadenceDays,
+      maturity_tab_label: maturityTabLabel,
     }),
   });
   if (!res.ok) {
@@ -589,7 +612,17 @@ export async function removeFdDataSource(id: number): Promise<void> {
 
 /** No scraper exists yet -- this stamps last_refreshed_date to now, it
  *  doesn't actually pull fresh rates. */
-export async function refreshFdDataSource(id: number): Promise<FdDataSource> {
+export type FdRateScrapeResult = {
+  pending_action_id: number;
+  status: "pending";
+  rate_count: number;
+};
+
+/** Runs the real scrape pipeline (fetch -> extract -> validate) and stages
+ *  the result as a pending action -- nothing is written to fd_universe or
+ *  last_refreshed_date yet. Review via fetchPendingActions +
+ *  approveAction/rejectAction. */
+export async function refreshFdDataSource(id: number): Promise<FdRateScrapeResult> {
   const res = await fetch(`${apiBase()}/api/fd-data-sources/${id}/refresh`, { method: "POST" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));

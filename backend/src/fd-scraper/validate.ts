@@ -1,0 +1,128 @@
+import type { ExtractedFdRate } from "./extract.js";
+
+export class FdRateValidationError extends Error {}
+
+// Generous bounds on what a real FD rate could plausibly be -- catches a
+// misread number (e.g. the model reading "6.5" as "65") before it ever
+// reaches the database, rather than relying solely on the DB's own
+// constraints (which only check tenure_end_days >= tenure_start_days and
+// band overlap, not whether a number is a plausible interest rate).
+const MIN_PLAUSIBLE_RATE_PCT = 2;
+const MAX_PLAUSIBLE_RATE_PCT = 12;
+
+function checkPlausibleRate(ratePct: number, label: string): void {
+  if (ratePct < MIN_PLAUSIBLE_RATE_PCT || ratePct > MAX_PLAUSIBLE_RATE_PCT) {
+    throw new FdRateValidationError(
+      `${label} of ${ratePct}% is outside the plausible range (${MIN_PLAUSIBLE_RATE_PCT}-${MAX_PLAUSIBLE_RATE_PCT}%) -- likely a misread, not a real rate.`
+    );
+  }
+}
+
+/** Validates an extraction batch before it's staged as a pending action --
+ *  catches a bad extraction with a clear message instead of surfacing a
+ *  raw DB constraint violation (or worse, silently accepting a plausible-
+ *  looking but wrong number, which no DB constraint can catch). */
+export function validateExtractedFdRates(rates: ExtractedFdRate[]): void {
+  if (rates.length === 0) {
+    throw new FdRateValidationError(
+      "No FD rate bands were extracted -- a live FD page should always have at least one tenure band, so this likely means the source page has changed or moved."
+    );
+  }
+
+  for (const rate of rates) {
+    if (rate.tenure_end_days < rate.tenure_start_days) {
+      throw new FdRateValidationError(
+        `Tenure band ${rate.tenure_start_days}-${rate.tenure_end_days} days has end before start.`
+      );
+    }
+    checkPlausibleRate(rate.rate_pct, `Rate for ${rate.tenure_start_days}-${rate.tenure_end_days} days`);
+    if (rate.women_specific_rate_pct !== null) {
+      checkPlausibleRate(
+        rate.women_specific_rate_pct,
+        `Women's rate for ${rate.tenure_start_days}-${rate.tenure_end_days} days`
+      );
+    }
+  }
+
+  // Pairwise overlap check -- the DB's exclusion constraint catches this
+  // too, but failing here gives a specific "these two bands overlap"
+  // message instead of a generic constraint-violation error, and catches
+  // it before any row in the batch is written (not just the first
+  // offending insert).
+  const sorted = [...rates].sort((a, b) => a.tenure_start_days - b.tenure_start_days);
+  for (let i = 1; i < sorted.length; i++) {
+    const prev = sorted[i - 1];
+    const curr = sorted[i];
+    if (curr.tenure_start_days <= prev.tenure_end_days) {
+      throw new FdRateValidationError(
+        `Extracted bands overlap: ${prev.tenure_start_days}-${prev.tenure_end_days} days and ` +
+          `${curr.tenure_start_days}-${curr.tenure_end_days} days.`
+      );
+    }
+  }
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** True if ratePct literally appears in text, in any of the decimal forms
+ *  a page might have written it in (e.g. 6.5 as "6.5" or "6.50"). Digit-
+ *  boundary lookaround so "6.5" doesn't match inside "16.5" or "6.50". */
+function numberAppearsInText(value: number, text: string): boolean {
+  const forms = new Set([value.toString(), value.toFixed(1), value.toFixed(2)]);
+  for (const form of forms) {
+    const pattern = new RegExp(`(?<![0-9.])${escapeRegExp(form)}(?!\\d)`);
+    if (pattern.test(text)) return true;
+  }
+  return false;
+}
+
+const GROUNDING_WINDOW_CHARS = 200;
+
+/** Catches a real failure mode found in testing: Claude fabricated a full,
+ *  individually-plausible, non-overlapping 17-band rate table for a bank
+ *  whose fetched page text didn't contain a single one of those numbers
+ *  (likely pattern-matching on general FD-rate knowledge rather than
+ *  reading the given text) -- the "do not fabricate" instruction in the
+ *  prompt alone isn't a reliable guarantee.
+ *
+ *  First attempt at this check just asked "does rate_pct appear ANYWHERE
+ *  on the page" -- too weak in practice: a real page is full of incidental
+ *  digit sequences (version strings, hex checksums, phone numbers, ad/
+ *  tracking params that change per load) that coincidentally match small
+ *  decimals like "4.25" or "7.8" somewhere, independent of whether the
+ *  claimed rate is real. Confirmed empirically: the same fabricated
+ *  Suryoday rates passed this weaker check on one fetch and failed it on
+ *  another fetch of the same page minutes apart.
+ *
+ *  This version is stricter: it requires tenure_label to appear verbatim
+ *  in the source (labels are supposed to be copied exactly, so a label
+ *  that isn't even present is itself a red flag), then requires rate_pct
+ *  to appear within a small window around that specific occurrence --
+ *  tying the rate to its own claimed tenure, not just to the page as a
+ *  whole. Deliberately checks only rate_pct, not women_specific_rate_pct
+ *  -- that field can be a legitimately *computed* value (base rate plus a
+ *  footnote addition, e.g. 7.80 + 0.05 = 7.85), which has no reason to
+ *  appear verbatim even when correct. Only meaningful for text sources --
+ *  callers must skip this for PDF content. */
+export function checkRatesGroundedInSource(rates: ExtractedFdRate[], sourceText: string): void {
+  const normalizedSource = sourceText.replace(/\s+/g, " ");
+  for (const rate of rates) {
+    const label = rate.tenure_label.replace(/\s+/g, " ").trim();
+    const labelIndex = label ? normalizedSource.indexOf(label) : -1;
+    if (labelIndex === -1) {
+      throw new FdRateValidationError(
+        `Tenure label "${rate.tenure_label}" does not appear anywhere in the fetched page text -- likely fabricated rather than read off the page.`
+      );
+    }
+    const windowStart = Math.max(0, labelIndex - GROUNDING_WINDOW_CHARS);
+    const windowEnd = Math.min(normalizedSource.length, labelIndex + label.length + GROUNDING_WINDOW_CHARS);
+    const window = normalizedSource.slice(windowStart, windowEnd);
+    if (!numberAppearsInText(rate.rate_pct, window)) {
+      throw new FdRateValidationError(
+        `Rate ${rate.rate_pct}% for "${rate.tenure_label}" doesn't appear near that tenure label in the fetched page text -- likely fabricated rather than read off the page.`
+      );
+    }
+  }
+}

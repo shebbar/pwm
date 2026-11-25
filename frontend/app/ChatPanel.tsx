@@ -8,6 +8,7 @@ import {
   rejectAction,
   streamChatMessage,
   type ChatMessage,
+  type ImpactSummary,
   type PendingAction,
 } from "@/lib/api";
 
@@ -49,6 +50,10 @@ function ProposalCard({
   onReject: (id: number) => void;
 }) {
   const fmtAge = (age: number | null) => (age === null ? "never depletes" : `depletes at ${age}`);
+  // Safe post-filter: refreshPendingActions only keeps PROPOSE_TOOL_NAMES
+  // kinds, which are the ones this panel knows always carry ImpactSummary.
+  const before = action.before_summary as ImpactSummary;
+  const after = action.after_summary as ImpactSummary;
   return (
     <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm dark:border-amber-900 dark:bg-amber-950/40">
       <p className="font-medium text-amber-900 dark:text-amber-100">
@@ -57,13 +62,13 @@ function ProposalCard({
       <div className="mt-2 grid grid-cols-2 gap-2 text-xs text-amber-800 dark:text-amber-200">
         <div>
           <p className="font-semibold">Before</p>
-          <p>{fmtAge(action.before_summary.depletion_age)}</p>
-          <p>Corpus at end age: ₹{action.before_summary.end_corpus_lakhs}L</p>
+          <p>{fmtAge(before.depletion_age)}</p>
+          <p>Corpus at end age: ₹{before.end_corpus_lakhs}L</p>
         </div>
         <div>
           <p className="font-semibold">After</p>
-          <p>{fmtAge(action.after_summary.depletion_age)}</p>
-          <p>Corpus at end age: ₹{action.after_summary.end_corpus_lakhs}L</p>
+          <p>{fmtAge(after.depletion_age)}</p>
+          <p>Corpus at end age: ₹{after.end_corpus_lakhs}L</p>
         </div>
       </div>
       <p className="mt-2 text-xs text-amber-700 dark:text-amber-300">
@@ -136,7 +141,11 @@ export default function ChatPanel() {
 
   function refreshPendingActions() {
     fetchPendingActions("pending")
-      .then(setPendingActions)
+      // Other proposal kinds (e.g. propose_fd_rate_scrape) share this same
+      // pending_actions table but have a different before/after shape and
+      // their own dedicated review UI elsewhere -- only render the kinds
+      // this panel actually knows how to display.
+      .then((actions) => setPendingActions(actions.filter((a) => PROPOSE_TOOL_NAMES.includes(a.tool_name))))
       .catch(() => {
         // Non-fatal: the chat itself still works without this list.
       });

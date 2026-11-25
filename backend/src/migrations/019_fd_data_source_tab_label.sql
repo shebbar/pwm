@@ -1,0 +1,18 @@
+-- MF screener feature (design_considerations.md, git-ignored, not in repo).
+-- Some bank FD pages show payout-frequency variants (monthly/quarterly/
+-- annual/maturity) behind tabs, defaulting to whichever tab isn't the
+-- maturity/cumulative payout this app scopes to for v1 (see B.2-adjacent
+-- working notes). Reading the data doesn't need a click -- a plain HTML
+-- fetch already contains every tab's text regardless of which one is
+-- CSS-visible -- but the review SCREENSHOT does: a screenshot only ever
+-- shows whatever's currently rendered, so confirming a maturity-rate
+-- proposal needs the Maturity tab actually clicked first, or the
+-- screenshot won't even contain the numbers being proposed.
+--
+-- Per-bank data, not a code branch: this is exactly the same kind of
+-- "how to fetch/present this bank's source" config fd_data_source already
+-- holds (source_uri, alt_uri), not a stable app-level fact like model
+-- pricing -- if a bank redesigns its site and the label changes, this
+-- gets edited via the admin UI, no deploy needed. Nullable: most bank
+-- pages have no payout-frequency tabs at all.
+ALTER TABLE fd_data_source ADD COLUMN IF NOT EXISTS maturity_tab_label TEXT;
