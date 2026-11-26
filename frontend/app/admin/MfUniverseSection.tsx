@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { CollapsibleSection } from "./CollapsibleSection";
 import {
   addMfUniverseFund,
+  backfillMfUniverseFund,
   bulkUploadMfUniverse,
   fetchMfUniverse,
   MF_CAP_SIZE_LABELS,
@@ -153,10 +154,14 @@ function FundRow({
   fund,
   onSave,
   onRemove,
+  onBackfill,
+  backfilling,
 }: {
   fund: MfUniverseFund;
   onSave: (id: number, input: MfUniverseFundInput) => Promise<void>;
   onRemove: (id: number) => void;
+  onBackfill: (id: number) => void;
+  backfilling: boolean;
 }) {
   const [editing, setEditing] = useState(false);
   const [form, setForm] = useState<MfUniverseFundInput>({
@@ -203,11 +208,22 @@ function FundRow({
         <td className="px-3 py-2 text-zinc-500 dark:text-zinc-400">
           {fund.cap_size ? MF_CAP_SIZE_LABELS[fund.cap_size] : "—"}
         </td>
+        <td className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400">
+          {fund.last_refreshed_date ?? "Not backfilled"}
+        </td>
         <td className="px-3 py-2 text-right">
           <button
             type="button"
+            disabled={backfilling}
+            onClick={() => onBackfill(fund.id)}
+            className="px-2 py-1 text-xs font-medium text-amber-700 hover:underline disabled:opacity-60 dark:text-amber-400"
+          >
+            {backfilling ? "Backfilling…" : "Backfill NAVs"}
+          </button>
+          <button
+            type="button"
             onClick={() => setEditing(true)}
-            className="px-2 py-1 text-xs font-medium text-zinc-600 hover:underline dark:text-zinc-400"
+            className="ml-2 px-2 py-1 text-xs font-medium text-zinc-600 hover:underline dark:text-zinc-400"
           >
             Edit
           </button>
@@ -225,7 +241,7 @@ function FundRow({
 
   return (
     <tr>
-      <td className="px-3 py-2" colSpan={6}>
+      <td className="px-3 py-2" colSpan={7}>
         <div className="grid gap-2 sm:grid-cols-4">
           <input
             value={form.name}
@@ -335,6 +351,7 @@ export function MfUniverseSection() {
   const [form, setForm] = useState<MfUniverseFundInput>(emptyFundForm());
   const [adding, setAdding] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [backfillingId, setBackfillingId] = useState<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
@@ -383,6 +400,21 @@ export function MfUniverseSection() {
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Remove failed");
+    }
+  };
+
+  const handleBackfill = async (id: number) => {
+    setError(null);
+    setUploadResult(null);
+    setBackfillingId(id);
+    try {
+      const { fetched, inserted } = await backfillMfUniverseFund(id);
+      setUploadResult(`Fetched ${fetched} NAV${fetched === 1 ? "" : "s"}, inserted ${inserted} new row${inserted === 1 ? "" : "s"}.`);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Backfill failed");
+    } finally {
+      setBackfillingId(null);
     }
   };
 
@@ -444,19 +476,29 @@ export function MfUniverseSection() {
                 <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
                   Cap size
                 </th>
+                <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
+                  NAV history
+                </th>
                 <th className="px-3 py-2 text-right font-medium text-zinc-600 dark:text-zinc-400" />
               </tr>
             </thead>
             <tbody className="divide-y divide-zinc-100 bg-white dark:divide-zinc-800 dark:bg-zinc-950">
               {funds.length === 0 && (
                 <tr>
-                  <td colSpan={6} className="px-3 py-4 text-center text-zinc-400 dark:text-zinc-500">
+                  <td colSpan={7} className="px-3 py-4 text-center text-zinc-400 dark:text-zinc-500">
                     No funds yet.
                   </td>
                 </tr>
               )}
               {funds.map((f) => (
-                <FundRow key={f.id} fund={f} onSave={handleSaveFund} onRemove={handleRemoveFund} />
+                <FundRow
+                  key={f.id}
+                  fund={f}
+                  onSave={handleSaveFund}
+                  onRemove={handleRemoveFund}
+                  onBackfill={handleBackfill}
+                  backfilling={backfillingId === f.id}
+                />
               ))}
             </tbody>
           </table>

@@ -1062,6 +1062,11 @@ export async function listMfUniverse(): Promise<MfUniverseRow[]> {
   return rows;
 }
 
+export async function getMfUniverseFundById(id: number): Promise<MfUniverseRow | null> {
+  const { rows } = await pool.query<MfUniverseRow>(`${MF_UNIVERSE_SELECT} WHERE mf_universe.id = $1`, [id]);
+  return rows[0] ?? null;
+}
+
 /** Fields a human curates directly -- excludes is_benchmark (only ever
  *  set via the single-fund add/edit form, not the CSV bulk path) and the
  *  computed return columns (filled by a future refresh job, not entered
@@ -1144,6 +1149,42 @@ export async function removeMfUniverseFund(id: number): Promise<void> {
   }
   const { rowCount } = await pool.query(`DELETE FROM mf_universe WHERE id = $1`, [id]);
   if (rowCount === 0) throw new Error(`No fund with id ${id}`);
+}
+
+/** Writes a fund's fetched historical NAV series into mf_navs. Additive,
+ *  not a replace-all: ON CONFLICT DO NOTHING per row, so re-running a
+ *  backfill (e.g. to fill in days mfapi.in added since the last pull) is
+ *  cheap and idempotent rather than needing its own "already backfilled"
+ *  tracking. Stamps last_refreshed_date the same way a successful FD
+ *  refresh does -- this *is* this fund's refresh, even though it's a
+ *  one-time bootstrap rather than a recurring job. */
+export async function backfillMfNavs(
+  mfUniverseId: number,
+  navs: { navDate: string; nav: number }[]
+): Promise<number> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    let inserted = 0;
+    for (const { navDate, nav } of navs) {
+      const { rowCount } = await client.query(
+        `INSERT INTO mf_navs (mf_universe_id, nav_date, nav) VALUES ($1, $2, $3)
+         ON CONFLICT (mf_universe_id, nav_date) DO NOTHING`,
+        [mfUniverseId, navDate, nav]
+      );
+      if (rowCount) inserted += rowCount;
+    }
+    await client.query(`UPDATE mf_universe SET last_refreshed_date = NOW()::date WHERE id = $1`, [
+      mfUniverseId,
+    ]);
+    await client.query("COMMIT");
+    return inserted;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 /** Bulk CSV-upload path -- always upserts with is_benchmark excluded from

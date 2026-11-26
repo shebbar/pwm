@@ -942,6 +942,20 @@ export async function removeMfUniverseFund(id: number): Promise<void> {
   }
 }
 
+/** One-time historical bootstrap from mfapi.in, not a recurring refresh --
+ *  writes directly, no pending_actions review (see backend route comment
+ *  for why). Safe to call again later (e.g. to fill in days mfapi.in
+ *  added since the last pull): additive, not a replace-all. */
+export async function backfillMfUniverseFund(id: number): Promise<{ fetched: number; inserted: number }> {
+  const res = await fetch(`${apiBase()}/api/mf-universe/${id}/backfill`, { method: "POST" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractMfUniverseErrorMessage(err, `Backfill failed (${res.status})`));
+  }
+  const data = (await res.json()) as { fetched: number; inserted: number };
+  return data;
+}
+
 /** rows are already-parsed CSV data (see CollapsibleSection usage in
  *  MfUniverseSection.tsx for the parser) -- this just posts the parsed
  *  JSON array, same validation path as the single-fund add form. */

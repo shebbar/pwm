@@ -14,12 +14,14 @@ import {
   addLlmModel,
   addMfUniverseFund,
   approvePendingAction,
+  backfillMfNavs,
   bulkUpsertMfUniverseFunds,
   filterLumps,
   getAgentRun,
   getAgentRunStats,
   getFdDataSourceById,
   getMfDataSource,
+  getMfUniverseFundById,
   linkPendingActionsToRun,
   listAgentRuns,
   listBanks,
@@ -60,6 +62,7 @@ import {
 } from "../data.js";
 import { pool } from "../db.js";
 import { extractFdRates } from "../fd-scraper/extract.js";
+import { fetchHistoricalNavs } from "../mf-scraper/backfill.js";
 import {
   captureFdPageScreenshot,
   FdPageFetchError,
@@ -1016,6 +1019,28 @@ apiRouter.post("/mf-universe/bulk", async (req, res) => {
     res.json({ ok: true, count });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to upload funds" });
+  }
+});
+
+// One-time historical bootstrap, not a recurring job -- fetch ->
+// validate -> write directly, no pending_actions review. Unlike the FD
+// scraper, there's no LLM extracting from unstructured content here
+// (mfapi.in is a structured JSON API), so the human-approval risk
+// category that review exists for doesn't apply -- see
+// design_considerations.md's F3/F5.2 reasoning.
+apiRouter.post("/mf-universe/:id/backfill", async (req, res) => {
+  const id = Number(req.params.id);
+  try {
+    const fund = await getMfUniverseFundById(id);
+    if (!fund) {
+      res.status(404).json({ error: `No fund with id ${id}` });
+      return;
+    }
+    const navs = await fetchHistoricalNavs(fund.scheme_code);
+    const inserted = await backfillMfNavs(id, navs);
+    res.json({ ok: true, fetched: navs.length, inserted });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to backfill fund" });
   }
 });
 
