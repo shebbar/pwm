@@ -28,6 +28,11 @@ async function maskAutomationFingerprint(context: import("playwright").BrowserCo
  *  tab's content is only in the DOM (for innerText) or on screen (for a
  *  screenshot) once it's the active one, unlike plain-fetched raw HTML
  *  where every tab's markup is present regardless of which is CSS-active. */
+/** How long to wait after the page's `load` event before reading/clicking
+ *  anything -- gives client-side rendering a moment to settle without
+ *  depending on the network ever going fully quiet. */
+const POST_LOAD_SETTLE_MS = 2_000;
+
 async function gotoAndSelectTab(
   page: import("playwright").Page,
   url: string,
@@ -35,7 +40,14 @@ async function gotoAndSelectTab(
 ): Promise<void> {
   let response;
   try {
-    response = await page.goto(url, { waitUntil: "networkidle", timeout: 30_000 });
+    // Deliberately "load", not "networkidle" -- confirmed on Ujjivan SFB's
+    // own live site that "networkidle" times out at 30s even though the
+    // page itself loads in ~1.2s, almost certainly a chat-widget/analytics
+    // script that polls continuously and never lets the network go fully
+    // idle. "load" plus a short fixed settle time below is more robust
+    // against that whole class of modern site, not just this one bank.
+    response = await page.goto(url, { waitUntil: "load", timeout: 30_000 });
+    await page.waitForTimeout(POST_LOAD_SETTLE_MS);
   } catch (err) {
     throw new FdPageFetchError(`Could not load ${url}: ${err instanceof Error ? err.message : String(err)}`);
   }
@@ -73,7 +85,7 @@ async function gotoAndSelectTab(
         );
       }
     }
-    await page.waitForLoadState("networkidle");
+    await page.waitForTimeout(POST_LOAD_SETTLE_MS);
   }
 }
 

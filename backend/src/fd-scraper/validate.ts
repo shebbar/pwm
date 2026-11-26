@@ -18,6 +18,37 @@ function checkPlausibleRate(ratePct: number, label: string): void {
   }
 }
 
+/** Resolves a specific, recurring pattern in real bank rate cards: a
+ *  special single-day promotional rate (e.g. "180 Days") sitting at the
+ *  exact start of a broader range (e.g. "6 months to < 1 year") that the
+ *  bank's own wording doesn't explicitly carve the special day out of --
+ *  unlike most of these cases on the same page, which do (e.g. "2 Year 1
+ *  day - 3 Year" already starts the day after its neighboring special
+ *  rate). Confirmed on Ujjivan SFB: "180 days" (180-180, 6.00%) and "6
+ *  months to < 1 year" (180-364, 5.50%) both literally start on day 180
+ *  under the 30/365-day conversion, which the DB's exclusion constraint
+ *  (and the overlap check below) would otherwise reject outright.
+ *
+ *  Rule, applied deterministically rather than left to the LLM to notice
+ *  reliably every time: a single-day band always takes precedence over a
+ *  same-starting broader band -- shift the broader band's start to the
+ *  day after. Only fires on an exact start-day collision with a genuine
+ *  single-day band (not two overlapping multi-day ranges, which is a
+ *  different, real problem the overlap check below should still catch).
+ *  Returns a new array; doesn't mutate the input. */
+export function resolveSingleDayCarveouts(rates: ExtractedFdRate[]): ExtractedFdRate[] {
+  const singleDayStarts = new Set(
+    rates.filter((r) => r.tenure_start_days === r.tenure_end_days).map((r) => r.tenure_start_days)
+  );
+  return rates.map((rate) => {
+    const isSingleDay = rate.tenure_start_days === rate.tenure_end_days;
+    if (!isSingleDay && singleDayStarts.has(rate.tenure_start_days)) {
+      return { ...rate, tenure_start_days: rate.tenure_start_days + 1 };
+    }
+    return rate;
+  });
+}
+
 /** Validates an extraction batch before it's staged as a pending action --
  *  catches a bad extraction with a clear message instead of surfacing a
  *  raw DB constraint violation (or worse, silently accepting a plausible-

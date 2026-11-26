@@ -58,7 +58,12 @@ import {
   fetchFdRatesTextViaBrowser,
   fetchFdSourceContent,
 } from "../fd-scraper/fetch-page.js";
-import { checkRatesGroundedInSource, FdRateValidationError, validateExtractedFdRates } from "../fd-scraper/validate.js";
+import {
+  checkRatesGroundedInSource,
+  FdRateValidationError,
+  resolveSingleDayCarveouts,
+  validateExtractedFdRates,
+} from "../fd-scraper/validate.js";
 import { estimateCostUsd, listVendors } from "../llm/registry.js";
 import { buildProjection } from "../projection.js";
 
@@ -675,7 +680,7 @@ apiRouter.post("/fd-data-sources/:id/refresh", async (req, res) => {
       if (content.kind === "pdf") {
         pdfBytes = content.data;
       }
-      rates = await extractFdRates(content);
+      rates = resolveSingleDayCarveouts(await extractFdRates(content));
       validateExtractedFdRates(rates);
       // Mechanical anti-fabrication check (see validate.ts) -- not
       // applicable to PDF content, which isn't plain text to search.
@@ -688,7 +693,7 @@ apiRouter.post("/fd-data-sources/:id/refresh", async (req, res) => {
         throw err;
       }
       const renderedText = await fetchFdRatesTextViaBrowser(source.source_uri, source.maturity_tab_label);
-      rates = await extractFdRates({ kind: "text", text: renderedText });
+      rates = resolveSingleDayCarveouts(await extractFdRates({ kind: "text", text: renderedText }));
       validateExtractedFdRates(rates);
       checkRatesGroundedInSource(rates, renderedText);
     }
