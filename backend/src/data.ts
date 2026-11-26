@@ -1158,6 +1158,95 @@ export async function removeMfUniverseFund(id: number): Promise<void> {
  *  tracking. Stamps last_refreshed_date the same way a successful FD
  *  refresh does -- this *is* this fund's refresh, even though it's a
  *  one-time bootstrap rather than a recurring job. */
+// Lookback window (in days, 30/365-day convention matching this app's FD
+// tenure math) and whether the period is annualized (CAGR) or a plain
+// point-to-point change. Settled 2026-11-26: 3y/5y are CAGR -- the
+// standard, comparable way trailing returns beyond 1 year are quoted (a
+// bare "3yr: 45%" is far less useful for comparing funds than "3yr CAGR:
+// 13.2% p.a."); 1y's CAGR and plain-change formulas are mathematically
+// identical over exactly one year, so it's listed as plain for simplicity.
+// latest_return_pct is a 1-month trailing return (its original "since we
+// started tracking this fund" meaning only made sense before backfill
+// existed, when mf_navs only accumulated forward from whenever a fund was
+// added).
+const RETURN_PERIODS: { column: string; lookbackDays: number; annualizeYears: number | null }[] = [
+  { column: "latest_return_pct", lookbackDays: 30, annualizeYears: null },
+  { column: "return_6m_pct", lookbackDays: 182, annualizeYears: null },
+  { column: "return_1y_pct", lookbackDays: 365, annualizeYears: null },
+  { column: "return_3y_pct", lookbackDays: 1095, annualizeYears: 3 },
+  { column: "return_5y_pct", lookbackDays: 1825, annualizeYears: 5 },
+];
+
+// A lookback target (e.g. "30 days ago") rarely has a NAV on that exact
+// date -- NAVs only exist on business days, and Indian market holiday
+// clusters (Diwali, long weekends) can skip a handful of consecutive
+// days. "Closest available NAV on or before the target" absorbs that
+// normally. This bounds how far off "closest" is allowed to be before
+// treating the period as not computable instead of silently using a
+// mismatched date -- catches a real gap in the data (not just a holiday),
+// not a holiday itself.
+const NAV_DATE_TOLERANCE_DAYS = 10;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+async function findNavOnOrBefore(
+  client: Queryable,
+  mfUniverseId: number,
+  targetDate: Date
+): Promise<{ nav: number; navDate: Date } | null> {
+  const { rows } = await client.query(
+    `SELECT nav, nav_date FROM mf_navs
+     WHERE mf_universe_id = $1 AND nav_date <= $2
+     ORDER BY nav_date DESC LIMIT 1`,
+    [mfUniverseId, targetDate.toISOString().slice(0, 10)]
+  );
+  if (rows.length === 0) return null;
+  return { nav: Number(rows[0].nav), navDate: new Date(rows[0].nav_date) };
+}
+
+/** Recomputes a fund's 5 return columns from its own mf_navs history --
+ *  never trusts a third party's return calculation (see F3/F5.2 in
+ *  design_considerations.md), always derived from the raw NAVs this app
+ *  already has. A newer fund without enough history for a given period
+ *  (or a fund with a genuine data gap wider than the tolerance above)
+ *  gets null for that column, not an extrapolated/wrong number -- the
+ *  same "named gap, not silently forced" treatment used everywhere else
+ *  in this feature. Takes the same Queryable duck-type as the rest of
+ *  this file so it can run inside an existing transaction (see
+ *  backfillMfNavs) or standalone against the shared pool. */
+export async function recomputeMfReturns(mfUniverseId: number, db: Queryable = pool): Promise<void> {
+  const { rows: latestRows } = await db.query(
+    `SELECT nav, nav_date FROM mf_navs WHERE mf_universe_id = $1 ORDER BY nav_date DESC LIMIT 1`,
+    [mfUniverseId]
+  );
+  if (latestRows.length === 0) return;
+
+  const latestNav = Number(latestRows[0].nav);
+  const latestDate = new Date(latestRows[0].nav_date);
+
+  const values: (number | null)[] = [];
+  for (const period of RETURN_PERIODS) {
+    const target = new Date(latestDate.getTime() - period.lookbackDays * MS_PER_DAY);
+    const found = await findNavOnOrBefore(db, mfUniverseId, target);
+    if (!found || Math.abs(found.navDate.getTime() - target.getTime()) / MS_PER_DAY > NAV_DATE_TOLERANCE_DAYS) {
+      values.push(null);
+      continue;
+    }
+    const ratio = latestNav / found.nav;
+    const pct = period.annualizeYears
+      ? (Math.pow(ratio, 1 / period.annualizeYears) - 1) * 100
+      : (ratio - 1) * 100;
+    values.push(Number(pct.toFixed(2)));
+  }
+
+  await db.query(
+    `UPDATE mf_universe
+     SET latest_return_pct = $1, return_6m_pct = $2, return_1y_pct = $3,
+         return_3y_pct = $4, return_5y_pct = $5
+     WHERE id = $6`,
+    [...values, mfUniverseId]
+  );
+}
+
 export async function backfillMfNavs(
   mfUniverseId: number,
   navs: { navDate: string; nav: number }[]
@@ -1177,6 +1266,11 @@ export async function backfillMfNavs(
     await client.query(`UPDATE mf_universe SET last_refreshed_date = NOW()::date WHERE id = $1`, [
       mfUniverseId,
     ]);
+    // Same transaction as the NAV insert above -- either both land or
+    // neither does, so the return columns can never reflect a different
+    // (older or partially-written) set of NAVs than what's actually
+    // stored, even if this step somehow failed on its own.
+    await recomputeMfReturns(mfUniverseId, client);
     await client.query("COMMIT");
     return inserted;
   } catch (err) {

@@ -20,6 +20,24 @@ import {
 const MF_CATEGORY_OPTIONS: MfCategory[] = ["equity", "fixed_income", "hybrid"];
 const MF_CAP_SIZE_OPTIONS: MfCapSize[] = ["large", "mid", "small", "diversified"];
 
+// There's no scheduler in this app -- NAV data is only as fresh as the
+// last time someone clicked "Backfill NAVs" for a fund (see
+// design_considerations.md's cadence discussion). 30 days, not a
+// per-fund configurable cadence like FD sources have, since there's no
+// per-fund fetch config here to attach one to -- same spirit as
+// BanksSection's staleness coloring, applied with a fixed threshold.
+const STALE_AFTER_DAYS = 30;
+
+function daysSince(dateStr: string | null): number | null {
+  if (!dateStr) return null;
+  const diffMs = Date.now() - new Date(dateStr).getTime();
+  return Math.floor(diffMs / (1000 * 60 * 60 * 24));
+}
+
+function fmtPct(value: string | null): string {
+  return value === null ? "—" : `${Number(value).toFixed(2)}%`;
+}
+
 // Columns a human actually curates by hand -- excludes is_benchmark (set
 // via the single-fund form only, not this bulk path) and the computed
 // return columns (filled by a future refresh job). Kept in one place so
@@ -208,7 +226,24 @@ function FundRow({
         <td className="px-3 py-2 text-zinc-500 dark:text-zinc-400">
           {fund.cap_size ? MF_CAP_SIZE_LABELS[fund.cap_size] : "—"}
         </td>
-        <td className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400">
+        <td className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400" title="1-month trailing">
+          {fmtPct(fund.latest_return_pct)}
+        </td>
+        <td className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400">{fmtPct(fund.return_6m_pct)}</td>
+        <td className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400">{fmtPct(fund.return_1y_pct)}</td>
+        <td className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400" title="Annualized (CAGR)">
+          {fmtPct(fund.return_3y_pct)}
+        </td>
+        <td className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400" title="Annualized (CAGR)">
+          {fmtPct(fund.return_5y_pct)}
+        </td>
+        <td
+          className={`px-3 py-2 text-xs ${
+            daysSince(fund.last_refreshed_date) === null || daysSince(fund.last_refreshed_date)! >= STALE_AFTER_DAYS
+              ? "text-amber-700 dark:text-amber-400"
+              : "text-zinc-500 dark:text-zinc-400"
+          }`}
+        >
           {fund.last_refreshed_date ?? "Not backfilled"}
         </td>
         <td className="px-3 py-2 text-right">
@@ -241,7 +276,7 @@ function FundRow({
 
   return (
     <tr>
-      <td className="px-3 py-2" colSpan={7}>
+      <td className="px-3 py-2" colSpan={12}>
         <div className="grid gap-2 sm:grid-cols-4">
           <input
             value={form.name}
@@ -476,6 +511,26 @@ export function MfUniverseSection() {
                 <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
                   Cap size
                 </th>
+                <th
+                  className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400"
+                  title="1-month trailing"
+                >
+                  1mo
+                </th>
+                <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">6mo</th>
+                <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">1yr</th>
+                <th
+                  className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400"
+                  title="Annualized (CAGR)"
+                >
+                  3yr
+                </th>
+                <th
+                  className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400"
+                  title="Annualized (CAGR)"
+                >
+                  5yr
+                </th>
                 <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
                   NAV history
                 </th>
@@ -485,7 +540,7 @@ export function MfUniverseSection() {
             <tbody className="divide-y divide-zinc-100 bg-white dark:divide-zinc-800 dark:bg-zinc-950">
               {funds.length === 0 && (
                 <tr>
-                  <td colSpan={7} className="px-3 py-4 text-center text-zinc-400 dark:text-zinc-500">
+                  <td colSpan={12} className="px-3 py-4 text-center text-zinc-400 dark:text-zinc-500">
                     No funds yet.
                   </td>
                 </tr>
