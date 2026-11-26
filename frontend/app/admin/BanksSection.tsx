@@ -291,6 +291,36 @@ function FdDataSourceRow({
   );
 }
 
+/** Collapsed by default -- these lists (banks, sources, rates) grow large
+ *  and most visits only need one of them open at a time, not all three
+ *  dumped on screen. Native <details> rather than a useState toggle: no
+ *  extra state to wire per section, and matches the pattern the pending-
+ *  scrape screenshot block already uses elsewhere in this file. */
+function CollapsibleSection({
+  title,
+  description,
+  children,
+}: {
+  title: string;
+  description?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <details className="group mt-6 [&:not(:first-of-type)]:border-t [&:not(:first-of-type)]:border-zinc-200 [&:not(:first-of-type)]:pt-6 dark:[&:not(:first-of-type)]:border-zinc-800">
+      <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+        <span className="inline-block text-zinc-400 transition-transform group-open:rotate-90 dark:text-zinc-500">
+          ▶
+        </span>
+        {title}
+      </summary>
+      {description && (
+        <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">{description}</p>
+      )}
+      <div className="mt-3">{children}</div>
+    </details>
+  );
+}
+
 export function BanksSection() {
   const [banks, setBanks] = useState<Bank[]>([]);
   const [sources, setSources] = useState<FdDataSource[]>([]);
@@ -513,17 +543,16 @@ export function BanksSection() {
 
   return (
     <section>
-      <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Banks</h2>
-      <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-        The shared catalog of banks/NBFCs -- both her own and comparison-only entities.
-      </p>
-
       {error && (
-        <p className="mt-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900 dark:bg-red-950/50 dark:text-red-200">
+        <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900 dark:bg-red-950/50 dark:text-red-200">
           {error}
         </p>
       )}
 
+      <CollapsibleSection
+        title="Banks"
+        description="The shared catalog of banks/NBFCs -- both her own and comparison-only entities."
+      >
       <div className="mt-4 overflow-x-auto rounded-xl border border-zinc-200 dark:border-zinc-800">
         <table className="min-w-full divide-y divide-zinc-200 text-sm dark:divide-zinc-800">
           <thead className="bg-zinc-50 dark:bg-zinc-900/50">
@@ -591,13 +620,12 @@ export function BanksSection() {
           {addingBank ? "Adding…" : "+ Add bank(s)"}
         </button>
       </form>
+      </CollapsibleSection>
 
-      <h3 className="mt-6 text-sm font-semibold text-zinc-900 dark:text-zinc-100">FD data sources</h3>
-      <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-        One source per bank -- where its FD rates get scraped from. Refresh fetches the page,
-        extracts rates via the LLM, and stages them for review below -- nothing is written until
-        approved. A bank needs a source here before it can have rates below.
-      </p>
+      <CollapsibleSection
+        title="FD data sources"
+        description="One source per bank -- where its FD rates get scraped from. Refresh fetches the page, extracts rates via the LLM, and stages them for review below -- nothing is written until approved. A bank needs a source here before it can have rates below."
+      >
       <div className="mt-2 overflow-x-auto rounded-xl border border-zinc-200 dark:border-zinc-800">
         <table className="min-w-full divide-y divide-zinc-200 text-sm dark:divide-zinc-800">
           <thead className="bg-zinc-50 dark:bg-zinc-900/50">
@@ -722,6 +750,7 @@ export function BanksSection() {
           {addingSource ? "Adding…" : "+ Add data source"}
         </button>
       </form>
+      </CollapsibleSection>
 
       {pendingScrapes.length > 0 && (
         <div className="mt-6">
@@ -827,11 +856,10 @@ export function BanksSection() {
         </div>
       )}
 
-      <h3 className="mt-6 text-sm font-semibold text-zinc-900 dark:text-zinc-100">FD rates</h3>
-      <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-        Tenure is a range (e.g. "46-60 days"), not a single value -- matches how banks actually
-        publish FD rate cards. Ranges can't overlap for the same bank.
-      </p>
+      <CollapsibleSection
+        title="FD rates"
+        description={'Tenure is a range (e.g. "46-60 days"), not a single value -- matches how banks actually publish FD rate cards. Ranges can\'t overlap for the same bank.'}
+      >
       <div className="mt-2 overflow-x-auto rounded-xl border border-zinc-200 dark:border-zinc-800">
         <table className="min-w-full divide-y divide-zinc-200 text-sm dark:divide-zinc-800">
           <thead className="bg-zinc-50 dark:bg-zinc-900/50">
@@ -969,6 +997,7 @@ export function BanksSection() {
           </button>
         </form>
       )}
+      </CollapsibleSection>
     </section>
   );
 }
