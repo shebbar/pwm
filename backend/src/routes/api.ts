@@ -497,6 +497,7 @@ const addBanksSchema = z.object({
 const updateBankSchema = z.object({
   name: z.string().trim().min(1),
   type: bankTypeSchema,
+  flexible_fd_available: z.boolean().optional().default(false),
 });
 
 const fdDataSourceSchema = z.object({
@@ -568,7 +569,12 @@ apiRouter.put("/banks/:id", async (req, res) => {
     return;
   }
   try {
-    await updateBank(Number(req.params.id), parsed.data.name, parsed.data.type as BankType);
+    await updateBank(
+      Number(req.params.id),
+      parsed.data.name,
+      parsed.data.type as BankType,
+      parsed.data.flexible_fd_available
+    );
     res.json({ ok: true });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update bank" });
@@ -811,6 +817,7 @@ apiRouter.post("/data-sources/mf/refresh", async (_req, res, next) => {
 
 const addInvestorProfileSchema = z.object({
   name: z.string().trim().min(1),
+  gender: z.enum(["male", "female"]),
 });
 
 const setProfileBanksSchema = z.object({
@@ -833,7 +840,7 @@ apiRouter.post("/investor-profiles", async (req, res) => {
     return;
   }
   try {
-    await addInvestorProfile(parsed.data.name);
+    await addInvestorProfile(parsed.data.name, parsed.data.gender);
     res.json({ ok: true });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to add profile" });

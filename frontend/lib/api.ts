@@ -474,6 +474,7 @@ export type Bank = {
   id: number;
   name: string;
   type: BankType;
+  flexible_fd_available: boolean;
   created_at: string;
 };
 
@@ -501,11 +502,16 @@ export async function addBanks(names: string, type: BankType): Promise<void> {
   }
 }
 
-export async function updateBank(id: number, name: string, type: BankType): Promise<void> {
+export async function updateBank(
+  id: number,
+  name: string,
+  type: BankType,
+  flexibleFdAvailable: boolean
+): Promise<void> {
   const res = await fetch(`${apiBase()}/api/banks/${id}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name, type }),
+    body: JSON.stringify({ name, type, flexible_fd_available: flexibleFdAvailable }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -639,6 +645,7 @@ export type FdUniverseRate = {
   bank_id: number;
   bank_name: string;
   bank_type: BankType;
+  flexible_fd_available: boolean;
   tenure_start_days: number;
   tenure_end_days: number;
   rate_pct: string;
@@ -750,9 +757,12 @@ export async function refreshMfDataSource(): Promise<MfDataSource> {
 
 // --- MF screener -- F5.1 investor profiles ---
 
+export type InvestorGender = "male" | "female";
+
 export type InvestorProfile = {
   id: number;
   name: string;
+  gender: InvestorGender | null;
   created_at: string;
 };
 
@@ -763,11 +773,11 @@ export async function fetchInvestorProfiles(): Promise<InvestorProfile[]> {
   return data.profiles;
 }
 
-export async function addInvestorProfile(name: string): Promise<void> {
+export async function addInvestorProfile(name: string, gender: InvestorGender): Promise<void> {
   const res = await fetch(`${apiBase()}/api/investor-profiles`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name }),
+    body: JSON.stringify({ name, gender }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));

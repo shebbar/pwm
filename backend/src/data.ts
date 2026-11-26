@@ -374,8 +374,17 @@ export async function approvePendingAction(
     }
     await apply(locked.row.proposed_input, client);
 
+    // Strips screenshot_data_uri (and any PDF-as-review-artifact data URI,
+    // same key) from after_summary once a decision is made -- it's only
+    // needed during the review window, and these are large (a full-page
+    // PNG or an entire PDF as base64), unlike the rest of this row's data.
+    // A no-op JSONB key removal for every other pending-action kind, which
+    // never had this key in the first place. The rates themselves (or
+    // whatever else is in after_summary) are kept for audit history.
     const { rows } = await client.query<PendingActionRow>(
-      `UPDATE pending_actions SET status = 'approved', decided_at = NOW(), decided_by = $2
+      `UPDATE pending_actions
+       SET status = 'approved', decided_at = NOW(), decided_by = $2,
+           after_summary = after_summary - 'screenshot_data_uri'
        WHERE id = $1 RETURNING *`,
       [id, decidedBy]
     );
@@ -403,8 +412,12 @@ export async function rejectPendingAction(
       return locked.shortCircuit;
     }
 
+    // Same screenshot_data_uri cleanup as approvePendingAction -- see the
+    // comment there.
     const { rows } = await client.query<PendingActionRow>(
-      `UPDATE pending_actions SET status = 'rejected', decided_at = NOW(), decided_by = $2, reason = $3
+      `UPDATE pending_actions
+       SET status = 'rejected', decided_at = NOW(), decided_by = $2, reason = $3,
+           after_summary = after_summary - 'screenshot_data_uri'
        WHERE id = $1 RETURNING *`,
       [id, decidedBy, reason ?? null]
     );
@@ -576,29 +589,39 @@ export type BankRow = {
   id: number;
   name: string;
   type: BankType;
+  flexible_fd_available: boolean;
   created_at: string;
 };
 
 export async function listBanks(): Promise<BankRow[]> {
   const { rows } = await pool.query<BankRow>(
-    `SELECT id, name, type, created_at FROM banks ORDER BY name`
+    `SELECT id, name, type, flexible_fd_available, created_at FROM banks ORDER BY name`
   );
   return rows;
 }
 
 /** Accepts multiple names at once (the admin UI's comma-separated input),
  *  all given the same type -- splitting into one insert per name on the
- *  caller's side kept this simpler than a bulk-insert statement. */
+ *  caller's side kept this simpler than a bulk-insert statement.
+ *  flexible_fd_available defaults false (the column's own DB default) for
+ *  a bulk add -- toggled per-bank afterward via updateBank, since a batch
+ *  of differently-named banks added in one go can't sensibly share a
+ *  single flexible-payout answer. */
 export async function addBanks(names: string[], type: BankType): Promise<void> {
   for (const name of names) {
     await pool.query(`INSERT INTO banks (name, type) VALUES ($1, $2)`, [name, type]);
   }
 }
 
-export async function updateBank(id: number, name: string, type: BankType): Promise<void> {
+export async function updateBank(
+  id: number,
+  name: string,
+  type: BankType,
+  flexibleFdAvailable: boolean
+): Promise<void> {
   const { rowCount } = await pool.query(
-    `UPDATE banks SET name = $1, type = $2 WHERE id = $3`,
-    [name, type, id]
+    `UPDATE banks SET name = $1, type = $2, flexible_fd_available = $3 WHERE id = $4`,
+    [name, type, flexibleFdAvailable, id]
   );
   if (rowCount === 0) throw new Error(`No bank with id ${id}`);
 }
@@ -717,6 +740,7 @@ export type FdUniverseRow = {
   bank_id: number;
   bank_name: string;
   bank_type: BankType;
+  flexible_fd_available: boolean;
   tenure_start_days: number;
   tenure_end_days: number;
   rate_pct: string;
@@ -725,7 +749,7 @@ export type FdUniverseRow = {
 export async function listFdUniverse(): Promise<FdUniverseRow[]> {
   const { rows } = await pool.query<FdUniverseRow>(
     `SELECT fu.id, fu.data_source_id, fds.bank_id, b.name AS bank_name, b.type AS bank_type,
-            fu.tenure_start_days, fu.tenure_end_days, fu.rate_pct
+            b.flexible_fd_available, fu.tenure_start_days, fu.tenure_end_days, fu.rate_pct
      FROM fd_universe fu
      JOIN fd_data_source fds ON fds.id = fu.data_source_id
      JOIN banks b ON b.id = fds.bank_id
@@ -911,22 +935,25 @@ export async function refreshMfDataSource(): Promise<void> {
 
 // --- MF screener -- F5.1 investor profiles ---
 
+export type InvestorGender = "male" | "female";
+
 export type InvestorProfileRow = {
   id: number;
   name: string;
+  gender: InvestorGender | null;
   created_at: string;
 };
 
 export async function listInvestorProfiles(): Promise<InvestorProfileRow[]> {
   const { rows } = await pool.query<InvestorProfileRow>(
-    `SELECT id, name, created_at FROM investor_profiles ORDER BY name`
+    `SELECT id, name, gender, created_at FROM investor_profiles ORDER BY name`
   );
   return rows;
 }
 
-export async function addInvestorProfile(name: string): Promise<void> {
+export async function addInvestorProfile(name: string, gender: InvestorGender): Promise<void> {
   try {
-    await pool.query(`INSERT INTO investor_profiles (name) VALUES ($1)`, [name]);
+    await pool.query(`INSERT INTO investor_profiles (name, gender) VALUES ($1, $2)`, [name, gender]);
   } catch (err) {
     if ((err as { code?: string }).code === "23505") {
       throw new Error(`A profile named "${name}" already exists.`);

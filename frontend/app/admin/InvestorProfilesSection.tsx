@@ -9,6 +9,7 @@ import {
   removeInvestorProfile,
   setBanksForProfile,
   type Bank,
+  type InvestorGender,
   type InvestorProfile,
 } from "@/lib/api";
 
@@ -20,6 +21,7 @@ export function InvestorProfilesSection() {
   const [error, setError] = useState<string | null>(null);
 
   const [newName, setNewName] = useState("");
+  const [newGender, setNewGender] = useState<InvestorGender | "">("");
   const [addingProfile, setAddingProfile] = useState(false);
   const [showNewForm, setShowNewForm] = useState(false);
 
@@ -64,11 +66,13 @@ export function InvestorProfilesSection() {
 
   const handleAddProfile = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (newGender === "") return;
     setAddingProfile(true);
     setError(null);
     try {
-      await addInvestorProfile(newName);
+      await addInvestorProfile(newName, newGender);
       setNewName("");
+      setNewGender("");
       setShowNewForm(false);
       await loadProfiles();
     } catch (e) {
@@ -176,7 +180,7 @@ export function InvestorProfilesSection() {
       </div>
 
       {showNewForm && (
-        <form onSubmit={handleAddProfile} className="mt-3 flex max-w-sm gap-2">
+        <form onSubmit={handleAddProfile} className="mt-3 flex max-w-lg gap-2">
           <input
             type="text"
             required
@@ -185,6 +189,16 @@ export function InvestorProfilesSection() {
             onChange={(e) => setNewName(e.target.value)}
             className="flex-1 rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
           />
+          <select
+            required
+            value={newGender}
+            onChange={(e) => setNewGender(e.target.value as InvestorGender | "")}
+            className="rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+          >
+            <option value="">Gender…</option>
+            <option value="male">Male</option>
+            <option value="female">Female</option>
+          </select>
           <button
             type="submit"
             disabled={addingProfile}

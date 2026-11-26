@@ -45,12 +45,13 @@ function BankRow({
   onRemove,
 }: {
   bank: Bank;
-  onSave: (id: number, name: string, type: BankType) => Promise<void>;
+  onSave: (id: number, name: string, type: BankType, flexibleFdAvailable: boolean) => Promise<void>;
   onRemove: (id: number) => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [name, setName] = useState(bank.name);
   const [type, setType] = useState<BankType>(bank.type);
+  const [flexibleFdAvailable, setFlexibleFdAvailable] = useState(bank.flexible_fd_available);
 
   if (!editing) {
     return (
@@ -58,6 +59,9 @@ function BankRow({
         <td className="px-3 py-2">{bank.name}</td>
         <td className="px-3 py-2 text-zinc-500 dark:text-zinc-400">
           {BANK_TYPE_LABELS[bank.type]}
+        </td>
+        <td className="px-3 py-2 text-zinc-500 dark:text-zinc-400">
+          {bank.flexible_fd_available ? "Yes" : "No"}
         </td>
         <td className="px-3 py-2 text-right">
           <button
@@ -101,11 +105,21 @@ function BankRow({
           ))}
         </select>
       </td>
+      <td className="px-3 py-2">
+        <label className="flex items-center gap-2 text-sm text-zinc-700 dark:text-zinc-300">
+          <input
+            type="checkbox"
+            checked={flexibleFdAvailable}
+            onChange={(e) => setFlexibleFdAvailable(e.target.checked)}
+          />
+          Flexible payout
+        </label>
+      </td>
       <td className="px-3 py-2 text-right">
         <button
           type="button"
           onClick={async () => {
-            await onSave(bank.id, name, type);
+            await onSave(bank.id, name, type, flexibleFdAvailable);
             setEditing(false);
           }}
           className="px-2 py-1 text-xs font-medium text-zinc-900 hover:underline dark:text-zinc-100"
@@ -117,6 +131,7 @@ function BankRow({
           onClick={() => {
             setName(bank.name);
             setType(bank.type);
+            setFlexibleFdAvailable(bank.flexible_fd_available);
             setEditing(false);
           }}
           className="ml-2 px-2 py-1 text-xs font-medium text-zinc-500 hover:underline dark:text-zinc-400"
@@ -343,10 +358,10 @@ export function BanksSection() {
     }
   };
 
-  const handleSaveBank = async (id: number, name: string, type: BankType) => {
+  const handleSaveBank = async (id: number, name: string, type: BankType, flexibleFdAvailable: boolean) => {
     setError(null);
     try {
-      await updateBank(id, name, type);
+      await updateBank(id, name, type, flexibleFdAvailable);
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Update failed");
@@ -519,13 +534,16 @@ export function BanksSection() {
               <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
                 Type
               </th>
+              <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
+                Flexible payout
+              </th>
               <th className="px-3 py-2 text-right font-medium text-zinc-600 dark:text-zinc-400" />
             </tr>
           </thead>
           <tbody className="divide-y divide-zinc-100 bg-white dark:divide-zinc-800 dark:bg-zinc-950">
             {banks.length === 0 && (
               <tr>
-                <td colSpan={3} className="px-3 py-4 text-center text-zinc-400 dark:text-zinc-500">
+                <td colSpan={4} className="px-3 py-4 text-center text-zinc-400 dark:text-zinc-500">
                   No banks yet.
                 </td>
               </tr>
@@ -854,7 +872,15 @@ export function BanksSection() {
                     }`}
                   >
                     {isInsured(r.bank_type) ? "Insured ≤ ₹5L" : "Not insured"}
-                  </span>
+                  </span>{" "}
+                  {r.flexible_fd_available && (
+                    <span
+                      title="Also offers monthly/quarterly payout schemes, at a lower rate than maturity payout"
+                      className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium text-sky-800 dark:bg-sky-950/50 dark:text-sky-300"
+                    >
+                      Flexible payout
+                    </span>
+                  )}
                 </td>
                 <td className="px-3 py-2">
                   {r.tenure_start_days}–{r.tenure_end_days}

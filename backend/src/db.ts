@@ -83,6 +83,7 @@ const MIGRATION_FILES = [
   "017_fd_universe_and_sources.sql",
   "018_investor_gender_and_womens_fd_rate.sql",
   "019_fd_data_source_tab_label.sql",
+  "020_bank_flexible_fd_payout.sql",
 ];
 
 export async function runMigrations(): Promise<void> {
