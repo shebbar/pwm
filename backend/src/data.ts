@@ -1127,11 +1127,14 @@ export async function updateMfUniverseFund(
   if (rowCount === 0) throw new Error(`No fund with id ${id}`);
 }
 
+/** Only blocks on mf_holdings -- real, irreplaceable data about an
+ *  investor's actual money. mf_navs is deliberately NOT guarded here:
+ *  it's a re-fetchable cache (cheap to rebuild from mfapi.in/AMFI any
+ *  time), not something worth blocking a delete over, so its FK is
+ *  ON DELETE CASCADE at the DB level (migration 022) -- removing a fund
+ *  that was added by mistake, even after its NAV history was backfilled,
+ *  just works, no manual cleanup step first. */
 export async function removeMfUniverseFund(id: number): Promise<void> {
-  const { rows: navRows } = await pool.query(`SELECT 1 FROM mf_navs WHERE mf_universe_id = $1`, [id]);
-  if (navRows.length > 0) {
-    throw new Error("Cannot delete this fund -- it still has NAV history on file. Remove that first.");
-  }
   const { rows: holdingRows } = await pool.query(
     `SELECT 1 FROM mf_holdings WHERE mf_universe_id = $1`,
     [id]

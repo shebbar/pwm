@@ -85,6 +85,7 @@ const MIGRATION_FILES = [
   "019_fd_data_source_tab_label.sql",
   "020_bank_flexible_fd_payout.sql",
   "021_mf_universe_navs_holdings.sql",
+  "022_mf_navs_cascade_delete.sql",
 ];
 
 export async function runMigrations(): Promise<void> {
