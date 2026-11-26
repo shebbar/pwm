@@ -99,29 +99,54 @@ const GROUNDING_WINDOW_CHARS = 200;
  *  This version is stricter: it requires tenure_label to appear verbatim
  *  in the source (labels are supposed to be copied exactly, so a label
  *  that isn't even present is itself a red flag), then requires rate_pct
- *  to appear within a small window around that specific occurrence --
- *  tying the rate to its own claimed tenure, not just to the page as a
- *  whole. Deliberately checks only rate_pct, not women_specific_rate_pct
- *  -- that field can be a legitimately *computed* value (base rate plus a
- *  footnote addition, e.g. 7.80 + 0.05 = 7.85), which has no reason to
- *  appear verbatim even when correct. Only meaningful for text sources --
- *  callers must skip this for PDF content. */
+ *  to appear within a small window around *some* occurrence of that label
+ *  -- tying the rate to its own claimed tenure, not just to the page as a
+ *  whole. Checks every occurrence, not just the first: confirmed on
+ *  Muthoot Capital that a short, generic label like "36 Months" can
+ *  legitimately appear more than once on a page for unrelated reasons
+ *  (its page has a footnote mentioning "...for 36 Months (Annual
+ *  scheme)" well before the actual rate table row for that same label) --
+ *  anchoring on only the first occurrence produced a false rejection of a
+ *  real, correct rate because the real table row happened to be the
+ *  *second* occurrence. Deliberately checks only rate_pct, not
+ *  women_specific_rate_pct -- that field can be a legitimately *computed*
+ *  value (base rate plus a footnote addition, e.g. 7.80 + 0.05 = 7.85),
+ *  which has no reason to appear verbatim even when correct. Only
+ *  meaningful for text sources -- callers must skip this for PDF content. */
 export function checkRatesGroundedInSource(rates: ExtractedFdRate[], sourceText: string): void {
   const normalizedSource = sourceText.replace(/\s+/g, " ");
   for (const rate of rates) {
     const label = rate.tenure_label.replace(/\s+/g, " ").trim();
-    const labelIndex = label ? normalizedSource.indexOf(label) : -1;
-    if (labelIndex === -1) {
+    if (!label) {
       throw new FdRateValidationError(
         `Tenure label "${rate.tenure_label}" does not appear anywhere in the fetched page text -- likely fabricated rather than read off the page.`
       );
     }
-    const windowStart = Math.max(0, labelIndex - GROUNDING_WINDOW_CHARS);
-    const windowEnd = Math.min(normalizedSource.length, labelIndex + label.length + GROUNDING_WINDOW_CHARS);
-    const window = normalizedSource.slice(windowStart, windowEnd);
-    if (!numberAppearsInText(rate.rate_pct, window)) {
+
+    let foundNearAnyOccurrence = false;
+    let searchFrom = 0;
+    let anyOccurrence = false;
+    for (;;) {
+      const labelIndex = normalizedSource.indexOf(label, searchFrom);
+      if (labelIndex === -1) break;
+      anyOccurrence = true;
+      const windowStart = Math.max(0, labelIndex - GROUNDING_WINDOW_CHARS);
+      const windowEnd = Math.min(normalizedSource.length, labelIndex + label.length + GROUNDING_WINDOW_CHARS);
+      if (numberAppearsInText(rate.rate_pct, normalizedSource.slice(windowStart, windowEnd))) {
+        foundNearAnyOccurrence = true;
+        break;
+      }
+      searchFrom = labelIndex + label.length;
+    }
+
+    if (!anyOccurrence) {
       throw new FdRateValidationError(
-        `Rate ${rate.rate_pct}% for "${rate.tenure_label}" doesn't appear near that tenure label in the fetched page text -- likely fabricated rather than read off the page.`
+        `Tenure label "${rate.tenure_label}" does not appear anywhere in the fetched page text -- likely fabricated rather than read off the page.`
+      );
+    }
+    if (!foundNearAnyOccurrence) {
+      throw new FdRateValidationError(
+        `Rate ${rate.rate_pct}% for "${rate.tenure_label}" doesn't appear near any occurrence of that tenure label in the fetched page text -- likely fabricated rather than read off the page.`
       );
     }
   }

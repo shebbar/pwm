@@ -44,14 +44,36 @@ async function gotoAndSelectTab(
   }
 
   if (tabLabel) {
-    try {
-      await page.getByText(tabLabel, { exact: false }).first().click({ timeout: 5_000 });
-      await page.waitForLoadState("networkidle");
-    } catch (err) {
-      throw new FdPageFetchError(
-        `Could not click the "${tabLabel}" tab on ${url}: ${err instanceof Error ? err.message : String(err)}`
-      );
+    const tab = page.getByText(tabLabel, { exact: false }).first();
+    const MAX_CLICK_ATTEMPTS = 3;
+    for (let attempt = 1; attempt <= MAX_CLICK_ATTEMPTS; attempt++) {
+      try {
+        await tab.click({ timeout: 5_000 });
+      } catch (err) {
+        throw new FdPageFetchError(
+          `Could not click the "${tabLabel}" tab on ${url}: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+      await page.waitForTimeout(600);
+      // Confirmed flaky on Muthoot Capital's own site: the first click on a
+      // Radix-style tab sometimes doesn't register at all (data-state stays
+      // "inactive"), second attempt usually does -- not something fingerprint
+      // masking or a longer wait fixes, genuinely needs a re-click. Only
+      // retries when data-state exists and shows the click didn't land; a
+      // site with no such attribute gets a single click, trusted as-is,
+      // rather than risking a second click toggling an accordion-style
+      // element back closed.
+      const dataState = await tab.getAttribute("data-state").catch(() => null);
+      if (dataState === null || dataState === "active") {
+        break;
+      }
+      if (attempt === MAX_CLICK_ATTEMPTS) {
+        throw new FdPageFetchError(
+          `Clicked the "${tabLabel}" tab on ${url} ${MAX_CLICK_ATTEMPTS} times but it never became active.`
+        );
+      }
     }
+    await page.waitForLoadState("networkidle");
   }
 }
 
