@@ -2,6 +2,7 @@ import { AdminForm } from "./AdminForm";
 import { BanksSection } from "./BanksSection";
 import { DataSourcesSection } from "./DataSourcesSection";
 import { InvestorProfilesSection } from "./InvestorProfilesSection";
+import { MfUniverseSection } from "./MfUniverseSection";
 
 export default function AdminPage() {
   return (
@@ -23,6 +24,7 @@ export default function AdminPage() {
       <div className="mt-8 space-y-8">
         <DataSourcesSection />
         <BanksSection />
+        <MfUniverseSection />
         <InvestorProfilesSection />
       </div>
     </main>

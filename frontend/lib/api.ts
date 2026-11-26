@@ -834,6 +834,114 @@ export async function setBanksForProfile(
   }
 }
 
+// --- MF screener -- F3 mf_universe (migration 021) ---
+
+export type MfCategory = "equity" | "fixed_income" | "hybrid";
+export type MfCapSize = "large" | "mid" | "small" | "diversified";
+
+export const MF_CATEGORY_LABELS: Record<MfCategory, string> = {
+  equity: "Equity",
+  fixed_income: "Fixed Income",
+  hybrid: "Hybrid",
+};
+
+export const MF_CAP_SIZE_LABELS: Record<MfCapSize, string> = {
+  large: "Large",
+  mid: "Mid",
+  small: "Small",
+  diversified: "Diversified",
+};
+
+export type MfUniverseFund = {
+  id: number;
+  scheme_code: string;
+  isin: string | null;
+  name: string;
+  amc_name: string;
+  category: MfCategory;
+  sub_category: string;
+  cap_size: MfCapSize | null;
+  is_benchmark: boolean;
+  expense_ratio_pct: string | null;
+  latest_return_pct: string | null;
+  return_6m_pct: string | null;
+  return_1y_pct: string | null;
+  return_3y_pct: string | null;
+  return_5y_pct: string | null;
+  last_refreshed_date: string | null;
+  created_at: string;
+};
+
+export type MfUniverseFundInput = {
+  scheme_code: string;
+  isin: string | null;
+  name: string;
+  amc_name: string;
+  category: MfCategory;
+  sub_category: string;
+  cap_size: MfCapSize | null;
+  expense_ratio_pct: number | null;
+  is_benchmark: boolean;
+};
+
+export async function fetchMfUniverse(): Promise<MfUniverseFund[]> {
+  const res = await fetch(`${apiBase()}/api/mf-universe`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  const data = (await res.json()) as { funds: MfUniverseFund[] };
+  return data.funds;
+}
+
+export async function addMfUniverseFund(input: MfUniverseFundInput): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/mf-universe`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(typeof err?.error === "string" ? err.error : `Add fund failed (${res.status})`);
+  }
+}
+
+export async function updateMfUniverseFund(id: number, input: MfUniverseFundInput): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/mf-universe/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(typeof err?.error === "string" ? err.error : `Update fund failed (${res.status})`);
+  }
+}
+
+export async function removeMfUniverseFund(id: number): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/mf-universe/${id}`, { method: "DELETE" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(typeof err?.error === "string" ? err.error : `Delete fund failed (${res.status})`);
+  }
+}
+
+/** rows are already-parsed CSV data (see CollapsibleSection usage in
+ *  MfUniverseSection.tsx for the parser) -- this just posts the parsed
+ *  JSON array, same validation path as the single-fund add form. */
+export async function bulkUploadMfUniverse(
+  rows: Omit<MfUniverseFundInput, "is_benchmark">[]
+): Promise<number> {
+  const res = await fetch(`${apiBase()}/api/mf-universe/bulk`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ rows }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(typeof err?.error === "string" ? err.error : `Bulk upload failed (${res.status})`);
+  }
+  const data = (await res.json()) as { count: number };
+  return data.count;
+}
+
 /** Triggered only by the "Get a second opinion" button in the chat UI.
  *  Returns the new critique run (its `reply` is the critique text itself,
  *  ready to render as its own card). */

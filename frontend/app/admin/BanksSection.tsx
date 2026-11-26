@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { CollapsibleSection } from "./CollapsibleSection";
 import {
   addBanks,
   addFdDataSource,
@@ -296,31 +297,6 @@ function FdDataSourceRow({
  *  dumped on screen. Native <details> rather than a useState toggle: no
  *  extra state to wire per section, and matches the pattern the pending-
  *  scrape screenshot block already uses elsewhere in this file. */
-function CollapsibleSection({
-  title,
-  description,
-  children,
-}: {
-  title: string;
-  description?: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <details className="group mt-6 [&:not(:first-of-type)]:border-t [&:not(:first-of-type)]:border-zinc-200 [&:not(:first-of-type)]:pt-6 dark:[&:not(:first-of-type)]:border-zinc-800">
-      <summary className="flex cursor-pointer list-none items-center gap-2 text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-        <span className="inline-block text-zinc-400 transition-transform group-open:rotate-90 dark:text-zinc-500">
-          ▶
-        </span>
-        {title}
-      </summary>
-      {description && (
-        <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">{description}</p>
-      )}
-      <div className="mt-3">{children}</div>
-    </details>
-  );
-}
-
 export function BanksSection() {
   const [banks, setBanks] = useState<Bank[]>([]);
   const [sources, setSources] = useState<FdDataSource[]>([]);

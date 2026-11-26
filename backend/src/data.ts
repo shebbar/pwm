@@ -1025,3 +1025,167 @@ export async function setBanksForProfile(
     client.release();
   }
 }
+
+// --- mf_universe: curated fund catalog (migration 021) ---
+
+export type MfCategory = "equity" | "fixed_income" | "hybrid";
+export type MfCapSize = "large" | "mid" | "small" | "diversified";
+
+export type MfUniverseRow = {
+  id: number;
+  scheme_code: string;
+  isin: string | null;
+  name: string;
+  amc_name: string;
+  category: MfCategory;
+  sub_category: string;
+  cap_size: MfCapSize | null;
+  is_benchmark: boolean;
+  expense_ratio_pct: string | null;
+  latest_return_pct: string | null;
+  return_6m_pct: string | null;
+  return_1y_pct: string | null;
+  return_3y_pct: string | null;
+  return_5y_pct: string | null;
+  last_refreshed_date: string | null;
+  created_at: string;
+};
+
+const MF_UNIVERSE_SELECT = `
+  SELECT id, scheme_code, isin, name, amc_name, category, sub_category, cap_size, is_benchmark,
+         expense_ratio_pct, latest_return_pct, return_6m_pct, return_1y_pct, return_3y_pct,
+         return_5y_pct, to_char(last_refreshed_date, 'YYYY-MM-DD') AS last_refreshed_date, created_at
+  FROM mf_universe`;
+
+export async function listMfUniverse(): Promise<MfUniverseRow[]> {
+  const { rows } = await pool.query<MfUniverseRow>(`${MF_UNIVERSE_SELECT} ORDER BY category, name`);
+  return rows;
+}
+
+/** Fields a human curates directly -- excludes is_benchmark (only ever
+ *  set via the single-fund add/edit form, not the CSV bulk path) and the
+ *  computed return columns (filled by a future refresh job, not entered
+ *  by hand). */
+export type MfUniverseInput = {
+  scheme_code: string;
+  isin: string | null;
+  name: string;
+  amc_name: string;
+  category: MfCategory;
+  sub_category: string;
+  cap_size: MfCapSize | null;
+  expense_ratio_pct: number | null;
+};
+
+export async function addMfUniverseFund(input: MfUniverseInput, isBenchmark: boolean): Promise<void> {
+  try {
+    await pool.query(
+      `INSERT INTO mf_universe (scheme_code, isin, name, amc_name, category, sub_category, cap_size, expense_ratio_pct, is_benchmark)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        input.scheme_code,
+        input.isin,
+        input.name,
+        input.amc_name,
+        input.category,
+        input.sub_category,
+        input.cap_size,
+        input.expense_ratio_pct,
+        isBenchmark,
+      ]
+    );
+  } catch (err) {
+    if ((err as { code?: string }).code === "23505") {
+      throw new Error(`A fund with scheme_code "${input.scheme_code}" already exists.`);
+    }
+    throw err;
+  }
+}
+
+export async function updateMfUniverseFund(
+  id: number,
+  input: MfUniverseInput,
+  isBenchmark: boolean
+): Promise<void> {
+  const { rowCount } = await pool.query(
+    `UPDATE mf_universe SET scheme_code = $1, isin = $2, name = $3, amc_name = $4, category = $5,
+            sub_category = $6, cap_size = $7, expense_ratio_pct = $8, is_benchmark = $9
+     WHERE id = $10`,
+    [
+      input.scheme_code,
+      input.isin,
+      input.name,
+      input.amc_name,
+      input.category,
+      input.sub_category,
+      input.cap_size,
+      input.expense_ratio_pct,
+      isBenchmark,
+      id,
+    ]
+  );
+  if (rowCount === 0) throw new Error(`No fund with id ${id}`);
+}
+
+export async function removeMfUniverseFund(id: number): Promise<void> {
+  const { rows: navRows } = await pool.query(`SELECT 1 FROM mf_navs WHERE mf_universe_id = $1`, [id]);
+  if (navRows.length > 0) {
+    throw new Error("Cannot delete this fund -- it still has NAV history on file. Remove that first.");
+  }
+  const { rows: holdingRows } = await pool.query(
+    `SELECT 1 FROM mf_holdings WHERE mf_universe_id = $1`,
+    [id]
+  );
+  if (holdingRows.length > 0) {
+    throw new Error("Cannot delete this fund -- at least one investor profile still holds it.");
+  }
+  const { rowCount } = await pool.query(`DELETE FROM mf_universe WHERE id = $1`, [id]);
+  if (rowCount === 0) throw new Error(`No fund with id ${id}`);
+}
+
+/** Bulk CSV-upload path -- always upserts with is_benchmark excluded from
+ *  the UPDATE clause, so re-uploading a revised CSV never resets a fund
+ *  that was separately flagged as a benchmark back to false; it only
+ *  ever defaults false on a genuinely new INSERT (the column's own DB
+ *  default). Keyed on scheme_code (its own UNIQUE constraint), not id,
+ *  since a human re-curating a CSV has no reason to know internal ids.
+ *  All-or-nothing: one transaction, same as setBanksForProfile's
+ *  replace-all pattern -- the caller (routes/api.ts) is expected to have
+ *  already validated every row before this is called. */
+export async function bulkUpsertMfUniverseFunds(rows: MfUniverseInput[]): Promise<number> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    for (const row of rows) {
+      await client.query(
+        `INSERT INTO mf_universe (scheme_code, isin, name, amc_name, category, sub_category, cap_size, expense_ratio_pct)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (scheme_code) DO UPDATE SET
+           isin = EXCLUDED.isin,
+           name = EXCLUDED.name,
+           amc_name = EXCLUDED.amc_name,
+           category = EXCLUDED.category,
+           sub_category = EXCLUDED.sub_category,
+           cap_size = EXCLUDED.cap_size,
+           expense_ratio_pct = EXCLUDED.expense_ratio_pct`,
+        [
+          row.scheme_code,
+          row.isin,
+          row.name,
+          row.amc_name,
+          row.category,
+          row.sub_category,
+          row.cap_size,
+          row.expense_ratio_pct,
+        ]
+      );
+    }
+    await client.query("COMMIT");
+    return rows.length;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}

@@ -12,7 +12,9 @@ import {
   addFdUniverseRate,
   addInvestorProfile,
   addLlmModel,
+  addMfUniverseFund,
   approvePendingAction,
+  bulkUpsertMfUniverseFunds,
   filterLumps,
   getAgentRun,
   getAgentRunStats,
@@ -27,6 +29,7 @@ import {
   listFdUniverse,
   listInvestorProfiles,
   listLlmModels,
+  listMfUniverse,
   listPendingActions,
   loadFlows,
   loadInvestmentBuckets,
@@ -41,13 +44,18 @@ import {
   removeFdUniverseRate,
   removeInvestorProfile,
   removeLlmModel,
+  removeMfUniverseFund,
   setBanksForProfile,
   stageFdRateScrapeProposal,
   updateBank,
   updateFdDataSource,
   updateFdUniverseRate,
   updateMfDataSource,
+  updateMfUniverseFund,
   type BankType,
+  type MfCapSize,
+  type MfCategory,
+  type MfUniverseInput,
   type PendingActionStatus,
 } from "../data.js";
 import { pool } from "../db.js";
@@ -886,6 +894,116 @@ apiRouter.put("/investor-profiles/:id/banks", async (req, res) => {
     res
       .status(400)
       .json({ error: e instanceof Error ? e.message : "Failed to update profile banks" });
+  }
+});
+
+// --- mf_universe: curated fund catalog (migration 021) ---
+
+const mfCategorySchema = z.enum(["equity", "fixed_income", "hybrid"]);
+const mfCapSizeSchema = z.enum(["large", "mid", "small", "diversified"]);
+
+const mfUniverseFields = {
+  scheme_code: z.string().trim().min(1),
+  isin: z.string().trim().min(1).nullable().optional().default(null),
+  name: z.string().trim().min(1),
+  amc_name: z.string().trim().min(1),
+  category: mfCategorySchema,
+  sub_category: z.string().trim().min(1),
+  cap_size: mfCapSizeSchema.nullable().optional().default(null),
+  // Generous sanity bound, not a tight real-world range -- catches an
+  // obvious misread (e.g. "45" typed instead of "0.45") without rejecting
+  // a genuinely unusual but real expense ratio.
+  expense_ratio_pct: z.number().positive().max(5).nullable().optional().default(null),
+};
+
+const mfUniverseSchema = z.object(mfUniverseFields);
+const addMfUniverseSchema = mfUniverseSchema.extend({
+  is_benchmark: z.boolean().optional().default(false),
+});
+
+const bulkMfUniverseSchema = z
+  .array(z.object(mfUniverseFields))
+  .min(1, "CSV must have at least one data row")
+  .refine(
+    (rows) => new Set(rows.map((r) => r.scheme_code)).size === rows.length,
+    { message: "Duplicate scheme_code within the uploaded file" }
+  );
+
+function toMfUniverseInput(data: z.infer<typeof mfUniverseSchema>): MfUniverseInput {
+  return {
+    scheme_code: data.scheme_code,
+    isin: data.isin,
+    name: data.name,
+    amc_name: data.amc_name,
+    category: data.category as MfCategory,
+    sub_category: data.sub_category,
+    cap_size: data.cap_size as MfCapSize | null,
+    expense_ratio_pct: data.expense_ratio_pct,
+  };
+}
+
+apiRouter.get("/mf-universe", async (_req, res, next) => {
+  try {
+    res.json({ funds: await listMfUniverse() });
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.post("/mf-universe", async (req, res) => {
+  const parsed = addMfUniverseSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await addMfUniverseFund(toMfUniverseInput(parsed.data), parsed.data.is_benchmark);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to add fund" });
+  }
+});
+
+apiRouter.put("/mf-universe/:id", async (req, res) => {
+  const parsed = addMfUniverseSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await updateMfUniverseFund(Number(req.params.id), toMfUniverseInput(parsed.data), parsed.data.is_benchmark);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update fund" });
+  }
+});
+
+apiRouter.delete("/mf-universe/:id", async (req, res) => {
+  try {
+    await removeMfUniverseFund(Number(req.params.id));
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to delete fund" });
+  }
+});
+
+// Bulk CSV-upload path -- the frontend parses the CSV into JSON (a
+// controlled, simple template, not arbitrary user input) and posts the
+// parsed rows here; validation (required fields, enum values, duplicate
+// scheme_code within the file) happens before any DB write, same
+// "validate the whole batch before touching anything" shape as the FD
+// scraper's pre-stage checks.
+apiRouter.post("/mf-universe/bulk", async (req, res) => {
+  const parsed = bulkMfUniverseSchema.safeParse(req.body?.rows);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    const count = await bulkUpsertMfUniverseFunds(parsed.data.map(toMfUniverseInput));
+    res.json({ ok: true, count });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to upload funds" });
   }
 });
 
