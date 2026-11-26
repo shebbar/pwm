@@ -2,9 +2,9 @@ import Link from "next/link";
 
 const links = [
   { href: "/", label: "Dashboard" },
+  { href: "/growth", label: "Growth" },
   { href: "/admin", label: "Financial Planning Setup" },
   { href: "/financial-data-setup", label: "Financial Data Setup" },
-  { href: "/growth", label: "Growth" },
   { href: "/admin/runs", label: "Agent Runs" },
 ];
 
