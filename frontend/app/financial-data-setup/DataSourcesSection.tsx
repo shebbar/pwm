@@ -72,10 +72,10 @@ export function DataSourcesSection() {
 
   return (
     <section>
-      <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Data sources</h2>
+      <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">MF data source</h2>
       <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
         Where MF NAV data comes from, and how stale it is. FD sourcing is per-bank -- see the
-        Banks section below. No scraper/fetcher is wired up yet -- "Refresh now" just stamps
+        Banks section above. No scraper/fetcher is wired up yet -- "Refresh now" just stamps
         today's date, it doesn't pull real numbers.
       </p>
 

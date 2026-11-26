@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { CollapsibleSection } from "./CollapsibleSection";
+import { CollapsibleSection } from "@/components/CollapsibleSection";
 import {
   addMfUniverseFund,
   backfillMfUniverseFund,
