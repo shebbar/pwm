@@ -138,7 +138,7 @@ function csvRowsToFundInputs(rows: string[][]): Omit<MfUniverseFundInput, "is_be
 function emptyFundForm(): MfUniverseFundInput {
   return {
     scheme_code: "",
-    isin: "",
+    isin: null,
     name: "",
     amc_name: "",
     category: "equity",

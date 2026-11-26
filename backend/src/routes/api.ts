@@ -917,9 +917,21 @@ const mfUniverseFields = {
 };
 
 const mfUniverseSchema = z.object(mfUniverseFields);
-const addMfUniverseSchema = mfUniverseSchema.extend({
-  is_benchmark: z.boolean().optional().default(false),
-});
+const addMfUniverseSchema = mfUniverseSchema
+  .extend({
+    is_benchmark: z.boolean().optional().default(false),
+  })
+  // An equity benchmark is looked up by (category, cap_size) together --
+  // one benchmark fund per cap_size bucket (Nifty 50/Midcap 150/Smallcap
+  // 250/Nifty 500), not just "the" equity benchmark. A null cap_size here
+  // would leave that lookup with no way to know which bucket this fund
+  // covers, so reject the combination up front rather than let it become
+  // a silent gap discovered later.
+  .refine((data) => !(data.is_benchmark && data.category === "equity" && data.cap_size === null), {
+    message:
+      "An equity benchmark fund needs a cap_size (large/mid/small/diversified) -- the comparison logic looks up a benchmark by category and cap_size together.",
+    path: ["cap_size"],
+  });
 
 const bulkMfUniverseSchema = z
   .array(z.object(mfUniverseFields))

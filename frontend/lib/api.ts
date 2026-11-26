@@ -884,6 +884,25 @@ export type MfUniverseFundInput = {
   is_benchmark: boolean;
 };
 
+/** mf-universe's zod .refine() validation errors (e.g. the equity-
+ *  benchmark-needs-cap_size rule) come back as a flatten()'d object
+ *  ({formErrors, fieldErrors}), not a plain string -- the generic
+ *  `typeof err?.error === "string"` check used elsewhere in this file
+ *  would silently swallow those into a useless "failed (400)" message.
+ *  Scoped to mf-universe specifically since this file's other entities'
+ *  add/update errors are already plain strings thrown from data.ts, not
+ *  zod .flatten() shapes. */
+function extractMfUniverseErrorMessage(err: unknown, fallback: string): string {
+  const e = (err as { error?: unknown } | undefined)?.error;
+  if (typeof e === "string") return e;
+  if (e && typeof e === "object") {
+    const flat = e as { formErrors?: string[]; fieldErrors?: Record<string, string[]> };
+    const messages = [...(flat.formErrors ?? []), ...Object.values(flat.fieldErrors ?? {}).flat()];
+    if (messages.length > 0) return messages.join("; ");
+  }
+  return fallback;
+}
+
 export async function fetchMfUniverse(): Promise<MfUniverseFund[]> {
   const res = await fetch(`${apiBase()}/api/mf-universe`, { cache: "no-store" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
@@ -899,7 +918,7 @@ export async function addMfUniverseFund(input: MfUniverseFundInput): Promise<voi
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(typeof err?.error === "string" ? err.error : `Add fund failed (${res.status})`);
+    throw new Error(extractMfUniverseErrorMessage(err, `Add fund failed (${res.status})`));
   }
 }
 
@@ -911,7 +930,7 @@ export async function updateMfUniverseFund(id: number, input: MfUniverseFundInpu
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(typeof err?.error === "string" ? err.error : `Update fund failed (${res.status})`);
+    throw new Error(extractMfUniverseErrorMessage(err, `Update fund failed (${res.status})`));
   }
 }
 
@@ -936,7 +955,7 @@ export async function bulkUploadMfUniverse(
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
-    throw new Error(typeof err?.error === "string" ? err.error : `Bulk upload failed (${res.status})`);
+    throw new Error(extractMfUniverseErrorMessage(err, `Bulk upload failed (${res.status})`));
   }
   const data = (await res.json()) as { count: number };
   return data.count;
