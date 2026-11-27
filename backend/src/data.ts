@@ -1247,6 +1247,31 @@ export async function recomputeMfReturns(mfUniverseId: number, db: Queryable = p
   );
 }
 
+/** Bulk, DB-only companion to recomputeMfReturns -- recomputes every
+ *  fund's return columns from whatever mf_navs history already exists,
+ *  without fetching anything externally. Safe to run across the whole
+ *  mf_universe in one request, unlike a bulk NAV backfill (which would
+ *  mean looping N external mfapi.in calls per request and risking a
+ *  timeout) -- this is pure arithmetic over rows already in Postgres.
+ *  Returns the number of funds touched. */
+export async function recomputeAllMfReturns(): Promise<number> {
+  const { rows } = await pool.query<{ id: number }>(`SELECT id FROM mf_universe`);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    for (const { id } of rows) {
+      await recomputeMfReturns(id, client);
+    }
+    await client.query("COMMIT");
+    return rows.length;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
 export async function backfillMfNavs(
   mfUniverseId: number,
   navs: { navDate: string; nav: number }[]

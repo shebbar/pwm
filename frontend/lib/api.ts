@@ -956,6 +956,20 @@ export async function backfillMfUniverseFund(id: number): Promise<{ fetched: num
   return data;
 }
 
+/** DB-only, no mfapi.in calls -- recomputes every fund's return columns
+ *  from whatever mf_navs history already exists. Safe as a single bulk
+ *  button (unlike backfill, which is deliberately one-fund-at-a-time to
+ *  avoid looping N external fetches inside one request). */
+export async function recomputeAllMfReturns(): Promise<number> {
+  const res = await fetch(`${apiBase()}/api/mf-universe/recompute-returns`, { method: "POST" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractMfUniverseErrorMessage(err, `Recompute returns failed (${res.status})`));
+  }
+  const data = (await res.json()) as { count: number };
+  return data.count;
+}
+
 /** rows are already-parsed CSV data (see CollapsibleSection usage in
  *  MfUniverseSection.tsx for the parser) -- this just posts the parsed
  *  JSON array, same validation path as the single-fund add form. */

@@ -39,6 +39,7 @@ import {
   loadLumpSumOutgoes,
   loadSettings,
   loadSwpPlans,
+  recomputeAllMfReturns,
   refreshMfDataSource,
   rejectPendingAction,
   removeBank,
@@ -1019,6 +1020,18 @@ apiRouter.post("/mf-universe/bulk", async (req, res) => {
     res.json({ ok: true, count });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to upload funds" });
+  }
+});
+
+// DB-only, no external fetch -- safe to run across every fund in one
+// request, unlike the per-fund backfill below. See recomputeAllMfReturns
+// in data.ts for why.
+apiRouter.post("/mf-universe/recompute-returns", async (_req, res) => {
+  try {
+    const count = await recomputeAllMfReturns();
+    res.json({ ok: true, count });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to recompute returns" });
   }
 });
 

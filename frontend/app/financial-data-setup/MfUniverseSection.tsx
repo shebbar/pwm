@@ -9,6 +9,7 @@ import {
   fetchMfUniverse,
   MF_CAP_SIZE_LABELS,
   MF_CATEGORY_LABELS,
+  recomputeAllMfReturns,
   removeMfUniverseFund,
   updateMfUniverseFund,
   type MfCapSize,
@@ -387,6 +388,7 @@ export function MfUniverseSection() {
   const [adding, setAdding] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [backfillingId, setBackfillingId] = useState<number | null>(null);
+  const [recomputingAll, setRecomputingAll] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const load = useCallback(async () => {
@@ -453,6 +455,21 @@ export function MfUniverseSection() {
     }
   };
 
+  const handleRecomputeAll = async () => {
+    setError(null);
+    setUploadResult(null);
+    setRecomputingAll(true);
+    try {
+      const count = await recomputeAllMfReturns();
+      setUploadResult(`Recomputed returns for ${count} fund${count === 1 ? "" : "s"}.`);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Recompute returns failed");
+    } finally {
+      setRecomputingAll(false);
+    }
+  };
+
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -494,7 +511,19 @@ export function MfUniverseSection() {
         title="MF universe"
         description="The curated mutual fund catalog -- Direct-plan only. Add a benchmark fund individually below (Nifty 50 / Midcap 150 / Smallcap 250 / Nifty 500 / etc.), or bulk-upload the rest via CSV."
       >
-        <div className="overflow-x-auto rounded-xl border border-zinc-200 dark:border-zinc-800">
+        <div className="flex justify-end">
+          <button
+            type="button"
+            disabled={recomputingAll}
+            onClick={handleRecomputeAll}
+            title="Recalculates every fund's return columns from NAV data already on file -- doesn't fetch anything new. Use Backfill NAVs per-fund to pull fresh NAVs first."
+            className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-600 dark:text-zinc-200 dark:hover:bg-zinc-900"
+          >
+            {recomputingAll ? "Recomputing…" : "Recompute all returns"}
+          </button>
+        </div>
+
+        <div className="mt-2 overflow-x-auto rounded-xl border border-zinc-200 dark:border-zinc-800">
           <table className="min-w-full divide-y divide-zinc-200 text-sm dark:divide-zinc-800">
             <thead className="bg-zinc-50 dark:bg-zinc-900/50">
               <tr>
