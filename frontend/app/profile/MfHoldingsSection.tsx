@@ -426,6 +426,19 @@ export function MfHoldingsSection() {
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || selectedProfileId === "") return;
+    // Replace-all is deliberate (see the CollapsibleSection description
+    // above), but it's also an easy thing to forget and lose real data
+    // to -- only prompt when there's actually something to lose.
+    if (holdings.length > 0) {
+      const profileName = profiles.find((p) => p.id === selectedProfileId)?.name ?? "this profile";
+      const proceed = window.confirm(
+        `This will replace ${profileName}'s ${holdings.length} existing holding${holdings.length === 1 ? "" : "s"} with whatever's in this file. Continue?`
+      );
+      if (!proceed) {
+        if (fileInputRef.current) fileInputRef.current.value = "";
+        return;
+      }
+    }
     setUploading(true);
     setError(null);
     setUploadResult(null);
