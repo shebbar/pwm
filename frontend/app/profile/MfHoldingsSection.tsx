@@ -352,9 +352,13 @@ export function MfHoldingsSection() {
   const load = useCallback(async () => {
     try {
       const [profileRows, fundRows] = await Promise.all([fetchInvestorProfiles(), fetchMfUniverse()]);
+      // fetchMfUniverse comes back grouped by category (matching the MF
+      // universe table's own curation-friendly order) -- alphabetical by
+      // name is what's actually useful when picking a fund to add here.
+      const sortedFunds = [...fundRows].sort((a, b) => a.name.localeCompare(b.name));
       setProfiles(profileRows);
-      setFunds(fundRows);
-      setForm((f) => ({ ...f, mf_universe_id: f.mf_universe_id || (fundRows[0]?.id ?? 0) }));
+      setFunds(sortedFunds);
+      setForm((f) => ({ ...f, mf_universe_id: f.mf_universe_id || (sortedFunds[0]?.id ?? 0) }));
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load");
     } finally {
