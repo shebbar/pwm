@@ -22,22 +22,13 @@ const MF_CATEGORY_OPTIONS: MfCategory[] = ["equity", "fixed_income", "hybrid"];
 const MF_CAP_SIZE_OPTIONS: MfCapSize[] = ["large", "mid", "small", "diversified"];
 
 // Display order for the table, distinct from listMfUniverse's own
-// (category, name) DB order -- Equity/Hybrid/Debt rather than
+// (category, name) DB order -- Equity/Hybrid/Fixed Income rather than
 // alphabetical category names, with each category's benchmark fund(s)
 // pinned to the top of that category before the rest sort alphabetically.
 const CATEGORY_DISPLAY_ORDER: Record<MfCategory, number> = {
   equity: 0,
   hybrid: 1,
   fixed_income: 2,
-};
-
-// "Debt" here, not MF_CATEGORY_LABELS' "Fixed Income" -- scoped to this
-// group-header row only, so the Category column cell and the Add-fund
-// form's dropdown keep their existing wording everywhere else.
-const CATEGORY_GROUP_LABELS: Record<MfCategory, string> = {
-  equity: "Equity",
-  hybrid: "Hybrid",
-  fixed_income: "Debt",
 };
 
 function sortFundsForDisplay(funds: MfUniverseFund[]): MfUniverseFund[] {
@@ -663,7 +654,7 @@ export function MfUniverseSection() {
                           colSpan={12}
                           className="bg-zinc-100 px-3 py-1.5 text-xs font-semibold uppercase tracking-wide text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800"
                         >
-                          {collapsed ? "▶" : "▼"} {CATEGORY_GROUP_LABELS[f.category]}
+                          {collapsed ? "▶" : "▼"} {MF_CATEGORY_LABELS[f.category]}
                         </td>
                       </tr>
                     )}
