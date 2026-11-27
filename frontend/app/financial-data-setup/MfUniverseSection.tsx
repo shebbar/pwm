@@ -22,11 +22,13 @@ const MF_CATEGORY_OPTIONS: MfCategory[] = ["equity", "fixed_income", "hybrid"];
 const MF_CAP_SIZE_OPTIONS: MfCapSize[] = ["large", "mid", "small", "diversified"];
 
 // There's no scheduler in this app -- NAV data is only as fresh as the
-// last time someone clicked "Backfill NAVs" for a fund (see
-// design_considerations.md's cadence discussion). 30 days, not a
-// per-fund configurable cadence like FD sources have, since there's no
-// per-fund fetch config here to attach one to -- same spirit as
-// BanksSection's staleness coloring, applied with a fixed threshold.
+// last time someone clicked "Backfill NAVs" for a fund, or clicked
+// "Refresh now" on the MF data source (which updates every curated fund
+// in one go via AMFI's daily feed -- see design_considerations.md's
+// cadence discussion). 30 days, not a per-fund configurable cadence like
+// FD sources have, since there's no per-fund fetch config here to attach
+// one to -- same spirit as BanksSection's staleness coloring, applied
+// with a fixed threshold.
 const STALE_AFTER_DAYS = 30;
 
 function daysSince(dateStr: string | null): number | null {

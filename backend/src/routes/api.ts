@@ -821,12 +821,12 @@ apiRouter.put("/data-sources/mf", async (req, res) => {
   }
 });
 
-apiRouter.post("/data-sources/mf/refresh", async (_req, res, next) => {
+apiRouter.post("/data-sources/mf/refresh", async (_req, res) => {
   try {
-    await refreshMfDataSource();
-    res.json(await getMfDataSource());
+    const { matched, inserted } = await refreshMfDataSource();
+    res.json({ ...(await getMfDataSource()), funds_matched: matched, funds_updated: inserted });
   } catch (e) {
-    next(e);
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to refresh MF data source" });
   }
 });
 

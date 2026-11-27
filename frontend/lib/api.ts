@@ -749,9 +749,19 @@ export async function updateMfDataSource(
   if (!res.ok) throw new Error(`API error ${res.status}`);
 }
 
-export async function refreshMfDataSource(): Promise<MfDataSource> {
+export type MfDataSourceRefreshResult = MfDataSource & {
+  funds_matched: number;
+  funds_updated: number;
+};
+
+export async function refreshMfDataSource(): Promise<MfDataSourceRefreshResult> {
   const res = await fetch(`${apiBase()}/api/data-sources/mf/refresh`, { method: "POST" });
-  if (!res.ok) throw new Error(`API error ${res.status}`);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof err?.error === "string" ? err.error : `Refresh failed (${res.status})`
+    );
+  }
   return res.json();
 }
 

@@ -9,6 +9,12 @@ import {
   type MfDataSource,
 } from "@/lib/api";
 
+// There's no scheduler in this app -- "Refresh now" below is the only
+// way AMFI's NAVAll.txt feed actually gets pulled, so this is a
+// one-click, do-everything action: fetch once, match every curated
+// fund's scheme code, then recompute returns/current_value for exactly
+// the funds that got a new NAV row. See refreshMfDataSource (data.ts).
+
 function daysSince(dateStr: string | null): number | null {
   if (!dateStr) return null;
   const diffMs = Date.now() - new Date(dateStr).getTime();
@@ -20,6 +26,7 @@ export function DataSourcesSection() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshResult, setRefreshResult] = useState<string | null>(null);
 
   const [name, setName] = useState("");
   const [sourceUri, setSourceUri] = useState("");
@@ -58,8 +65,13 @@ export function DataSourcesSection() {
   const handleRefresh = async () => {
     setRefreshing(true);
     setError(null);
+    setRefreshResult(null);
     try {
-      setMf(await refreshMfDataSource());
+      const result = await refreshMfDataSource();
+      setMf(result);
+      setRefreshResult(
+        `Matched ${result.funds_matched} fund${result.funds_matched === 1 ? "" : "s"} in today's AMFI feed, added ${result.funds_updated} new NAV row${result.funds_updated === 1 ? "" : "s"}.`
+      );
     } catch (e) {
       setError(e instanceof Error ? e.message : "Refresh failed");
     } finally {
@@ -82,7 +94,7 @@ export function DataSourcesSection() {
       <CollapsibleSection
         title="MF data source"
         description={
-          'Where MF NAV data comes from, and how stale it is. FD sourcing is per-bank -- see the Banks section above. No scraper/fetcher is wired up yet -- "Refresh now" just stamps today\'s date, it doesn\'t pull real numbers.'
+          'Where MF NAV data comes from, and how stale it is. FD sourcing is per-bank -- see the Banks section above. "Refresh now" fetches AMFI\'s NAVAll.txt and updates every fund already in the MF universe catalog.'
         }
       >
       <div className="max-w-md rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
@@ -167,6 +179,9 @@ export function DataSourcesSection() {
                 {refreshing ? "Refreshing…" : "Refresh now"}
               </button>
             </div>
+            {refreshResult && (
+              <p className="mt-2 text-xs text-emerald-700 dark:text-emerald-400">{refreshResult}</p>
+            )}
           </>
         )}
       </div>

@@ -1,5 +1,6 @@
 import { pool } from "./db.js";
 import { PENDING_ACTION_TTL_MINUTES } from "./config.js";
+import { fetchAmfiNavAll, parseAmfiNavAll } from "./mf-scraper/amfi-nav-refresh.js";
 import type {
   FlowRow,
   InvestmentBucketRow,
@@ -929,8 +930,64 @@ export async function updateMfDataSource(
   );
 }
 
-export async function refreshMfDataSource(): Promise<void> {
-  await pool.query(`UPDATE mf_data_source SET last_refreshed_date = NOW()::date WHERE id = 1`);
+/** The ongoing daily NAV feed -- unlike mf-scraper/backfill.ts's one-
+ *  time historical pull per fund from mfapi.in, this is a single fetch
+ *  of AMFI's whole-market NAVAll.txt (one row per scheme, today's NAV
+ *  only) matched against whatever funds already exist in mf_universe.
+ *  Scheme codes not in the catalog are silently ignored -- this app only
+ *  ever wants NAVs for curated funds, not all ~40,000 schemes AMFI
+ *  tracks. Same derived-column refresh as backfillMfNavs: return
+ *  columns and holdings' current_value get recomputed for every touched
+ *  fund in the same transaction as the NAV insert. Safe to run in a
+ *  single request despite covering every curated fund at once (unlike a
+ *  hypothetical bulk per-fund backfill) because it's exactly one
+ *  external fetch, not N -- the per-fund cost is pure in-memory parsing
+ *  and cheap DB writes. */
+export async function refreshMfDataSource(): Promise<{ matched: number; inserted: number }> {
+  const source = await getMfDataSource();
+  if (!source.source_uri) {
+    throw new Error("MF data source has no source_uri configured.");
+  }
+  const text = await fetchAmfiNavAll(source.source_uri);
+  const parsedRows = parseAmfiNavAll(text);
+
+  const { rows: catalogRows } = await pool.query<{ id: number; scheme_code: string }>(
+    `SELECT id, scheme_code FROM mf_universe`
+  );
+  const idByCode = new Map(catalogRows.map((r) => [r.scheme_code, r.id]));
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    let inserted = 0;
+    const touchedFundIds = new Set<number>();
+    for (const row of parsedRows) {
+      const mfUniverseId = idByCode.get(row.schemeCode);
+      if (mfUniverseId === undefined) continue;
+      const { rowCount } = await client.query(
+        `INSERT INTO mf_navs (mf_universe_id, nav_date, nav) VALUES ($1, $2, $3)
+         ON CONFLICT (mf_universe_id, nav_date) DO NOTHING`,
+        [mfUniverseId, row.navDate, row.nav]
+      );
+      if (rowCount) inserted += rowCount;
+      touchedFundIds.add(mfUniverseId);
+    }
+    for (const mfUniverseId of touchedFundIds) {
+      await client.query(`UPDATE mf_universe SET last_refreshed_date = NOW()::date WHERE id = $1`, [
+        mfUniverseId,
+      ]);
+      await recomputeMfReturns(mfUniverseId, client);
+      await recomputeHoldingsCurrentValue(mfUniverseId, client);
+    }
+    await client.query(`UPDATE mf_data_source SET last_refreshed_date = NOW()::date WHERE id = 1`);
+    await client.query("COMMIT");
+    return { matched: touchedFundIds.size, inserted };
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
 }
 
 // --- MF screener -- F5.1 investor profiles ---
