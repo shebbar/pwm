@@ -41,6 +41,20 @@ function fmtPct(value: string | null): string {
   return value === null ? "—" : `${Number(value).toFixed(2)}%`;
 }
 
+// A return column is null exactly when recomputeMfReturns (data.ts)
+// couldn't find a NAV within NAV_DATE_TOLERANCE_DAYS (10 days) of that
+// period's lookback target -- a real gap, not a holiday. Surfacing that
+// reason here, on the null cell itself, is a more targeted signal than
+// a separate "scan the whole history for any gap" check would be: most
+// gaps never land near one of the 5 fixed lookback points and so never
+// affect a return at all, making a generic scanner noisy by comparison.
+const RETURN_GAP_HINT = "No NAV within 10 days of this lookback point -- try Backfill NAVs.";
+
+function returnTooltip(baseLabel: string | null, value: string | null): string | undefined {
+  if (value === null) return baseLabel ? `${baseLabel}. ${RETURN_GAP_HINT}` : RETURN_GAP_HINT;
+  return baseLabel ?? undefined;
+}
+
 // Columns a human actually curates by hand -- excludes is_benchmark (set
 // via the single-fund form only, not this bulk path) and the computed
 // return columns (filled by a future refresh job). Kept in one place so
@@ -229,15 +243,34 @@ function FundRow({
         <td className="px-3 py-2 text-zinc-500 dark:text-zinc-400">
           {fund.cap_size ? MF_CAP_SIZE_LABELS[fund.cap_size] : "—"}
         </td>
-        <td className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400" title="1-month trailing">
+        <td
+          className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400"
+          title={returnTooltip("1-month trailing", fund.latest_return_pct)}
+        >
           {fmtPct(fund.latest_return_pct)}
         </td>
-        <td className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400">{fmtPct(fund.return_6m_pct)}</td>
-        <td className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400">{fmtPct(fund.return_1y_pct)}</td>
-        <td className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400" title="Annualized (CAGR)">
+        <td
+          className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400"
+          title={returnTooltip(null, fund.return_6m_pct)}
+        >
+          {fmtPct(fund.return_6m_pct)}
+        </td>
+        <td
+          className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400"
+          title={returnTooltip(null, fund.return_1y_pct)}
+        >
+          {fmtPct(fund.return_1y_pct)}
+        </td>
+        <td
+          className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400"
+          title={returnTooltip("Annualized (CAGR)", fund.return_3y_pct)}
+        >
           {fmtPct(fund.return_3y_pct)}
         </td>
-        <td className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400" title="Annualized (CAGR)">
+        <td
+          className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400"
+          title={returnTooltip("Annualized (CAGR)", fund.return_5y_pct)}
+        >
           {fmtPct(fund.return_5y_pct)}
         </td>
         <td
