@@ -1064,12 +1064,14 @@ apiRouter.post("/mf-universe/:id/backfill", async (req, res) => {
 
 // --- mf_holdings: what an investor profile actually holds (migration 021) ---
 
+// current_value is deliberately not a field here -- it's derived from
+// units * latest NAV (recomputeHoldingsCurrentValue, data.ts), never
+// accepted as input from either the manual form or the CSV path below.
 const mfHoldingFields = {
   mf_universe_id: z.number().int().positive(),
   is_direct: z.boolean(),
   units: z.number().positive().nullable().optional().default(null),
   invested_value: z.number().positive().nullable().optional().default(null),
-  current_value: z.number().positive().nullable().optional().default(null),
   xirr_pct: z.number().nullable().optional().default(null),
   first_transaction_date: z.string().trim().min(1).nullable().optional().default(null),
   underperforming: z.boolean().optional().default(false),
@@ -1085,8 +1087,8 @@ const mfHoldingCsvRowSchema = z.object({
   is_direct: z.boolean(),
   units: z.number().positive(),
   invested_value: z.number().positive().nullable().optional().default(null),
-  current_value: z.number().positive().nullable().optional().default(null),
   first_transaction_date: z.string().trim().min(1).nullable().optional().default(null),
+  underperforming: z.boolean().optional().default(false),
 });
 const bulkMfHoldingsSchema = z
   .array(mfHoldingCsvRowSchema)

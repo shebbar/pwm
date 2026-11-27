@@ -1203,6 +1203,18 @@ async function findNavOnOrBefore(
   return { nav: Number(rows[0].nav), navDate: new Date(rows[0].nav_date) };
 }
 
+async function getLatestNav(
+  mfUniverseId: number,
+  db: Queryable
+): Promise<{ nav: number; navDate: Date } | null> {
+  const { rows } = await db.query(
+    `SELECT nav, nav_date FROM mf_navs WHERE mf_universe_id = $1 ORDER BY nav_date DESC LIMIT 1`,
+    [mfUniverseId]
+  );
+  if (rows.length === 0) return null;
+  return { nav: Number(rows[0].nav), navDate: new Date(rows[0].nav_date) };
+}
+
 /** Recomputes a fund's 5 return columns from its own mf_navs history --
  *  never trusts a third party's return calculation (see F3/F5.2 in
  *  design_considerations.md), always derived from the raw NAVs this app
@@ -1214,14 +1226,10 @@ async function findNavOnOrBefore(
  *  this file so it can run inside an existing transaction (see
  *  backfillMfNavs) or standalone against the shared pool. */
 export async function recomputeMfReturns(mfUniverseId: number, db: Queryable = pool): Promise<void> {
-  const { rows: latestRows } = await db.query(
-    `SELECT nav, nav_date FROM mf_navs WHERE mf_universe_id = $1 ORDER BY nav_date DESC LIMIT 1`,
-    [mfUniverseId]
-  );
-  if (latestRows.length === 0) return;
+  const latest = await getLatestNav(mfUniverseId, db);
+  if (!latest) return;
 
-  const latestNav = Number(latestRows[0].nav);
-  const latestDate = new Date(latestRows[0].nav_date);
+  const { nav: latestNav, navDate: latestDate } = latest;
 
   const values: (number | null)[] = [];
   for (const period of RETURN_PERIODS) {
@@ -1244,6 +1252,33 @@ export async function recomputeMfReturns(mfUniverseId: number, db: Queryable = p
          return_3y_pct = $4, return_5y_pct = $5
      WHERE id = $6`,
     [...values, mfUniverseId]
+  );
+}
+
+/** Keeps every holding of this fund (across every investor profile) in
+ *  sync with its latest known NAV -- current_value = units * latest NAV,
+ *  converted to this app's Rs-Lakhs convention. Never trusted from an
+ *  import (see F5.2, 2026-11-27): same "derive, don't import" principle
+ *  already applied to the return columns above. One UPDATE across every
+ *  matching holding, since current_value only depends on the fund and
+ *  the holding's own units, not on which specific holding triggered the
+ *  recompute. A holding with no units, or a fund with no NAV history
+ *  yet, gets/keeps current_value null rather than a stale or wrong
+ *  number -- a Regular-plan holding's current_value is a named
+ *  approximation using the Direct-plan NAV series (see mf_holdings'
+ *  schema comment), not a gap. */
+export async function recomputeHoldingsCurrentValue(
+  mfUniverseId: number,
+  db: Queryable = pool
+): Promise<void> {
+  const latest = await getLatestNav(mfUniverseId, db);
+  await db.query(
+    `UPDATE mf_holdings
+     SET current_value = CASE WHEN units IS NOT NULL AND $1::numeric IS NOT NULL
+                               THEN ROUND((units * $1) / 100000, 2)
+                               ELSE NULL END
+     WHERE mf_universe_id = $2`,
+    [latest ? latest.nav : null, mfUniverseId]
   );
 }
 
@@ -1296,6 +1331,10 @@ export async function backfillMfNavs(
     // (older or partially-written) set of NAVs than what's actually
     // stored, even if this step somehow failed on its own.
     await recomputeMfReturns(mfUniverseId, client);
+    // Any holding of this fund has its current_value derived from the
+    // same latest NAV -- recompute it here too, so "Backfill NAVs" is
+    // the one place both derived numbers get refreshed.
+    await recomputeHoldingsCurrentValue(mfUniverseId, client);
     await client.query("COMMIT");
     return inserted;
   } catch (err) {
@@ -1389,21 +1428,23 @@ export async function listMfHoldingsForProfile(profileId: number): Promise<MfHol
   return rows;
 }
 
-/** Fields the manual add/edit form sets directly. invested_value/
- *  current_value are entered (and stored) in Rs Lakhs here, matching
- *  every other hand-typed amount in this app (investment_buckets, lump
- *  sums, etc.) -- unlike the CSV bulk path below, which takes raw Rupees
- *  straight from a CAS export and converts. xirr_pct is never set by
- *  either import path (see F5.2 decision, 2026-11-27: no source gives a
- *  real XIRR without a cashflow solver this app doesn't have yet) -- it
- *  only ever comes from manual entry here, if the investor looks it up
- *  elsewhere. */
+/** Fields the manual add/edit form sets directly. invested_value is
+ *  entered (and stored) in Rs Lakhs here, matching every other
+ *  hand-typed amount in this app (investment_buckets, lump sums, etc.)
+ *  -- unlike the CSV bulk path below, which takes raw Rupees straight
+ *  from a CAS export and converts. current_value is deliberately NOT
+ *  settable here (see recomputeHoldingsCurrentValue, 2026-11-27) --
+ *  derived from units * latest NAV after every add/edit, never trusted
+ *  from an import or hand entry, same "derive, don't import" principle
+ *  as the return columns. xirr_pct is never derived either (no source
+ *  gives a real XIRR without a cashflow solver this app doesn't have
+ *  yet) -- it only ever comes from manual entry here, if the investor
+ *  looks it up elsewhere. */
 export type MfHoldingInput = {
   mf_universe_id: number;
   is_direct: boolean;
   units: number | null;
   invested_value: number | null;
-  current_value: number | null;
   xirr_pct: number | null;
   first_transaction_date: string | null;
   underperforming: boolean;
@@ -1412,15 +1453,14 @@ export type MfHoldingInput = {
 export async function addMfHolding(profileId: number, input: MfHoldingInput): Promise<void> {
   try {
     await pool.query(
-      `INSERT INTO mf_holdings (investor_profile_id, mf_universe_id, is_direct, units, invested_value, current_value, xirr_pct, first_transaction_date, underperforming)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      `INSERT INTO mf_holdings (investor_profile_id, mf_universe_id, is_direct, units, invested_value, xirr_pct, first_transaction_date, underperforming)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
       [
         profileId,
         input.mf_universe_id,
         input.is_direct,
         input.units,
         input.invested_value,
-        input.current_value,
         input.xirr_pct,
         input.first_transaction_date,
         input.underperforming,
@@ -1432,19 +1472,19 @@ export async function addMfHolding(profileId: number, input: MfHoldingInput): Pr
     }
     throw err;
   }
+  await recomputeHoldingsCurrentValue(input.mf_universe_id);
 }
 
 export async function updateMfHolding(id: number, input: MfHoldingInput): Promise<void> {
   const { rowCount } = await pool.query(
     `UPDATE mf_holdings SET mf_universe_id = $1, is_direct = $2, units = $3, invested_value = $4,
-            current_value = $5, xirr_pct = $6, first_transaction_date = $7, underperforming = $8
-     WHERE id = $9`,
+            xirr_pct = $5, first_transaction_date = $6, underperforming = $7
+     WHERE id = $8`,
     [
       input.mf_universe_id,
       input.is_direct,
       input.units,
       input.invested_value,
-      input.current_value,
       input.xirr_pct,
       input.first_transaction_date,
       input.underperforming,
@@ -1452,6 +1492,7 @@ export async function updateMfHolding(id: number, input: MfHoldingInput): Promis
     ]
   );
   if (rowCount === 0) throw new Error(`No holding with id ${id}`);
+  await recomputeHoldingsCurrentValue(input.mf_universe_id);
 }
 
 export async function removeMfHolding(id: number): Promise<void> {
@@ -1466,9 +1507,11 @@ export async function removeMfHolding(id: number): Promise<void> {
  *  name; an unmatched or ambiguous name fails the whole upload with a
  *  named error rather than guessing via fuzzy matching -- a holding
  *  silently attached to the wrong fund is worse than a rejected upload.
- *  invested_value/current_value arrive as raw Rupees (what a CAS export
- *  actually shows) and are converted to this app's Rs-Lakhs convention
- *  here, not by the caller.
+ *  invested_value arrives as raw Rupees (what a CAS export actually
+ *  shows) and is converted to this app's Rs-Lakhs convention here, not
+ *  by the caller. current_value isn't a column here at all -- it's
+ *  derived from units * latest NAV after the insert below, same as the
+ *  manual add/edit path (see recomputeHoldingsCurrentValue).
  *
  *  Whole-profile replace-all, same shape as setBanksForProfile: nothing
  *  is deleted until every row has resolved cleanly, so a bad upload
@@ -1478,8 +1521,8 @@ export type MfHoldingCsvRow = {
   is_direct: boolean;
   units: number;
   invested_value: number | null;
-  current_value: number | null;
   first_transaction_date: string | null;
+  underperforming: boolean;
 };
 
 export async function replaceMfHoldingsForProfile(
@@ -1512,9 +1555,10 @@ export async function replaceMfHoldingsForProfile(
     }
 
     await client.query(`DELETE FROM mf_holdings WHERE investor_profile_id = $1`, [profileId]);
+    const touchedFundIds = new Set<number>();
     for (const { mfUniverseId, row } of resolved) {
       await client.query(
-        `INSERT INTO mf_holdings (investor_profile_id, mf_universe_id, is_direct, units, invested_value, current_value, first_transaction_date)
+        `INSERT INTO mf_holdings (investor_profile_id, mf_universe_id, is_direct, units, invested_value, first_transaction_date, underperforming)
          VALUES ($1, $2, $3, $4, $5, $6, $7)`,
         [
           profileId,
@@ -1522,10 +1566,14 @@ export async function replaceMfHoldingsForProfile(
           row.is_direct,
           row.units,
           row.invested_value === null ? null : row.invested_value / 100000,
-          row.current_value === null ? null : row.current_value / 100000,
           row.first_transaction_date,
+          row.underperforming,
         ]
       );
+      touchedFundIds.add(mfUniverseId);
+    }
+    for (const mfUniverseId of touchedFundIds) {
+      await recomputeHoldingsCurrentValue(mfUniverseId, client);
     }
     await client.query("COMMIT");
     return resolved.length;

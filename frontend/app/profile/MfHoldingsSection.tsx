@@ -28,7 +28,6 @@ function emptyHoldingForm(defaultFundId: number | null): MfHoldingInput {
     is_direct: true,
     units: null,
     invested_value: null,
-    current_value: null,
     xirr_pct: null,
     first_transaction_date: null,
     underperforming: false,
@@ -39,22 +38,24 @@ function emptyHoldingForm(defaultFundId: number | null): MfHoldingInput {
 // (not scheme_code: a real MFCentral/CAS export never has one, only a
 // free-text fund name) must exactly match a fund already in the MF
 // universe catalog, matched case-insensitively server-side. xirr_pct
-// isn't here: no source gives a real XIRR without a cashflow solver this
-// app doesn't have yet (see F5.2 decision, 2026-11-27) -- fill it in by
-// hand afterward if you have it elsewhere.
+// and current_value aren't here: xirr_pct because no source gives a real
+// XIRR without a cashflow solver this app doesn't have yet (see F5.2
+// decision, 2026-11-27) -- fill it in by hand afterward if you have it
+// elsewhere; current_value because it's derived server-side from
+// units * latest NAV, never trusted from an import (same decision).
 const CSV_COLUMNS = [
   "scheme_name",
   "is_direct",
   "units",
   "invested_value",
-  "current_value",
   "first_transaction_date",
+  "underperforming",
 ] as const;
 
 const CSV_TEMPLATE = [
   CSV_COLUMNS.join(","),
-  '"Example Large Cap Fund Direct Growth",Yes,1234.567,360000,615036.22,2023-02-13',
-  '"Example Short Duration Fund Regular Growth",No,500.123,240000,,',
+  '"Example Large Cap Fund Direct Growth",Yes,1234.567,360000,2023-02-13,No',
+  '"Example Short Duration Fund Regular Growth",No,500.123,240000,,No',
 ].join("\n");
 
 function downloadCsvTemplate() {
@@ -115,8 +116,8 @@ type HoldingCsvRow = {
   is_direct: boolean;
   units: number;
   invested_value: number | null;
-  current_value: number | null;
   first_transaction_date: string | null;
+  underperforming: boolean;
 };
 
 function parseYesNo(raw: string, rowNum: number, column: string): boolean {
@@ -148,14 +149,14 @@ function csvRowsToHoldingInputs(rows: string[][]): HoldingCsvRow[] {
       throw new Error(`Row ${rowNum}: units must be a positive number, got "${unitsRaw}"`);
     }
     const investedRaw = get("invested_value");
-    const currentRaw = get("current_value");
+    const underperformingRaw = get("underperforming");
     return {
       scheme_name: schemeName,
       is_direct: parseYesNo(get("is_direct"), rowNum, "is_direct"),
       units,
       invested_value: investedRaw ? Number(investedRaw) : null,
-      current_value: currentRaw ? Number(currentRaw) : null,
       first_transaction_date: get("first_transaction_date") || null,
+      underperforming: underperformingRaw ? parseYesNo(underperformingRaw, rowNum, "underperforming") : false,
     };
   });
 }
@@ -177,7 +178,6 @@ function HoldingRow({
     is_direct: holding.is_direct,
     units: holding.units !== null ? Number(holding.units) : null,
     invested_value: holding.invested_value !== null ? Number(holding.invested_value) : null,
-    current_value: holding.current_value !== null ? Number(holding.current_value) : null,
     xirr_pct: holding.xirr_pct !== null ? Number(holding.xirr_pct) : null,
     first_transaction_date: holding.first_transaction_date,
     underperforming: holding.underperforming,
@@ -189,7 +189,6 @@ function HoldingRow({
       is_direct: holding.is_direct,
       units: holding.units !== null ? Number(holding.units) : null,
       invested_value: holding.invested_value !== null ? Number(holding.invested_value) : null,
-      current_value: holding.current_value !== null ? Number(holding.current_value) : null,
       xirr_pct: holding.xirr_pct !== null ? Number(holding.xirr_pct) : null,
       first_transaction_date: holding.first_transaction_date,
       underperforming: holding.underperforming,
@@ -283,16 +282,6 @@ function HoldingRow({
               setForm((f) => ({ ...f, invested_value: e.target.value ? Number(e.target.value) : null }))
             }
             placeholder="Invested value (Rs Lakhs)"
-            className="rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-900"
-          />
-          <input
-            type="number"
-            step="0.01"
-            value={form.current_value ?? ""}
-            onChange={(e) =>
-              setForm((f) => ({ ...f, current_value: e.target.value ? Number(e.target.value) : null }))
-            }
-            placeholder="Current value (Rs Lakhs)"
             className="rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-900"
           />
           <input
@@ -506,7 +495,12 @@ export function MfHoldingsSection() {
                     <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">Cap size</th>
                     <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">Units</th>
                     <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">Invested (L)</th>
-                    <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">Current (L)</th>
+                    <th
+                      className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400"
+                      title="Derived from units * latest NAV -- refreshed on save and on Backfill NAVs, never entered directly."
+                    >
+                      Current (L)
+                    </th>
                     <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">XIRR</th>
                     <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
                       First txn
@@ -595,20 +589,6 @@ export function MfHoldingsSection() {
               </label>
               <label className="block">
                 <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
-                  Current value (Rs Lakhs)
-                </span>
-                <input
-                  type="number"
-                  step="0.01"
-                  value={form.current_value ?? ""}
-                  onChange={(e) =>
-                    setForm((f) => ({ ...f, current_value: e.target.value ? Number(e.target.value) : null }))
-                  }
-                  className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-                />
-              </label>
-              <label className="block">
-                <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
                   XIRR % (optional)
                 </span>
                 <input
@@ -652,10 +632,12 @@ export function MfHoldingsSection() {
             </h3>
             <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
               Required columns: scheme_name (must exactly match a fund name already in the MF
-              universe catalog above), is_direct (Yes/No), units. Optional: invested_value,
-              current_value (raw Rupees, as shown in a MFCentral/CAS export -- converted to Rs
-              Lakhs automatically), first_transaction_date (YYYY-MM-DD). Replaces this
-              profile&apos;s entire holdings list -- it isn&apos;t an incremental add.
+              universe catalog above), is_direct (Yes/No), units. Optional: invested_value (raw
+              Rupees, as shown in a MFCentral/CAS export -- converted to Rs Lakhs automatically),
+              first_transaction_date (YYYY-MM-DD), underperforming (Yes/No). No current_value
+              column -- it&apos;s derived from units * latest NAV, same as the manual form.
+              Replaces this profile&apos;s entire holdings list -- it isn&apos;t an incremental
+              add.
             </p>
             <div className="mt-2 flex flex-wrap items-center gap-3">
               <button

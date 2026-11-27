@@ -1010,17 +1010,19 @@ export type MfHolding = {
   created_at: string;
 };
 
-/** invested_value/current_value/xirr_pct here are entered (and stored)
- *  directly in Rs Lakhs -- this is the manual add/edit form, so it
- *  follows this app's usual hand-typed-amount convention (same as
- *  investment_buckets etc.), unlike the CSV bulk path below which takes
- *  raw Rupees straight from a CAS export. */
+/** invested_value/xirr_pct here are entered (and stored) directly in Rs
+ *  Lakhs -- this is the manual add/edit form, so it follows this app's
+ *  usual hand-typed-amount convention (same as investment_buckets etc.),
+ *  unlike the CSV bulk path below which takes raw Rupees straight from a
+ *  CAS export. current_value isn't settable here at all -- the backend
+ *  derives it from units * latest NAV after every add/edit (see
+ *  recomputeHoldingsCurrentValue, data.ts), so neither this form nor the
+ *  CSV template has a field for it. */
 export type MfHoldingInput = {
   mf_universe_id: number;
   is_direct: boolean;
   units: number | null;
   invested_value: number | null;
-  current_value: number | null;
   xirr_pct: number | null;
   first_transaction_date: string | null;
   underperforming: boolean;
@@ -1070,8 +1072,10 @@ export async function removeMfHolding(id: number): Promise<void> {
 /** rows are already-parsed CSV data, matched against the MF universe
  *  catalog by scheme name (not scheme code -- a real CAS export never
  *  has one) and converted from Rupees to Rs Lakhs, both server-side (see
- *  replaceMfHoldingsForProfile in data.ts). Replaces this profile's
- *  entire holdings list, same shape as setBanksForProfile. */
+ *  replaceMfHoldingsForProfile in data.ts). No current_value field --
+ *  derived server-side from units * latest NAV, same as the manual add/
+ *  edit form. Replaces this profile's entire holdings list, same shape
+ *  as setBanksForProfile. */
 export async function bulkUploadMfHoldings(
   profileId: number,
   rows: {
@@ -1079,8 +1083,8 @@ export async function bulkUploadMfHoldings(
     is_direct: boolean;
     units: number;
     invested_value: number | null;
-    current_value: number | null;
     first_transaction_date: string | null;
+    underperforming: boolean;
   }[]
 ): Promise<number> {
   const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/mf-holdings/bulk`, {
