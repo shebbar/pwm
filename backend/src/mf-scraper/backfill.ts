@@ -52,16 +52,24 @@ export async function fetchHistoricalNavs(schemeCode: string): Promise<FetchedNa
     );
   }
 
-  const navs: FetchedNav[] = body.data.map(({ date, nav }) => {
+  const navs: FetchedNav[] = [];
+  for (const { date, nav } of body.data) {
     // mfapi.in's own date format is DD-MM-YYYY, confirmed against a real
     // response -- converted to YYYY-MM-DD for Postgres.
     const [dd, mm, yyyy] = date.split("-");
     const navValue = Number(nav);
-    if (!dd || !mm || !yyyy || !Number.isFinite(navValue) || navValue <= 0) {
+    if (!dd || !mm || !yyyy || !Number.isFinite(navValue)) {
       throw new MfBackfillError(`Scheme ${schemeCode}: unparseable NAV row (date="${date}", nav="${nav}").`);
     }
-    return { navDate: `${yyyy}-${mm}-${dd}`, nav: navValue };
-  });
+    // A handful of real schemes have a genuine 0.00000 row on mfapi.in
+    // (confirmed against scheme 120465: 1 such row out of 3429, an
+    // isolated placeholder for "no NAV this date" -- the fund was
+    // trading normally on the surrounding dates). Same spirit as AMFI's
+    // own "N.A." for a missing day: skip that one date rather than
+    // failing the whole fund's backfill over it.
+    if (navValue <= 0) continue;
+    navs.push({ navDate: `${yyyy}-${mm}-${dd}`, nav: navValue });
+  }
 
   navs.sort((a, b) => a.navDate.localeCompare(b.navDate));
   for (let i = 1; i < navs.length; i++) {
