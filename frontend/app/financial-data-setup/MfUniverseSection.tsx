@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { CollapsibleSection } from "@/components/CollapsibleSection";
 import {
   addMfUniverseFund,
@@ -20,6 +20,34 @@ import {
 
 const MF_CATEGORY_OPTIONS: MfCategory[] = ["equity", "fixed_income", "hybrid"];
 const MF_CAP_SIZE_OPTIONS: MfCapSize[] = ["large", "mid", "small", "diversified"];
+
+// Display order for the table, distinct from listMfUniverse's own
+// (category, name) DB order -- Equity/Hybrid/Debt rather than
+// alphabetical category names, with each category's benchmark fund(s)
+// pinned to the top of that category before the rest sort alphabetically.
+const CATEGORY_DISPLAY_ORDER: Record<MfCategory, number> = {
+  equity: 0,
+  hybrid: 1,
+  fixed_income: 2,
+};
+
+// "Debt" here, not MF_CATEGORY_LABELS' "Fixed Income" -- scoped to this
+// group-header row only, so the Category column cell and the Add-fund
+// form's dropdown keep their existing wording everywhere else.
+const CATEGORY_GROUP_LABELS: Record<MfCategory, string> = {
+  equity: "Equity",
+  hybrid: "Hybrid",
+  fixed_income: "Debt",
+};
+
+function sortFundsForDisplay(funds: MfUniverseFund[]): MfUniverseFund[] {
+  return [...funds].sort((a, b) => {
+    const categoryDiff = CATEGORY_DISPLAY_ORDER[a.category] - CATEGORY_DISPLAY_ORDER[b.category];
+    if (categoryDiff !== 0) return categoryDiff;
+    if (a.is_benchmark !== b.is_benchmark) return a.is_benchmark ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
+}
 
 // There's no scheduler in this app -- NAV data is only as fresh as the
 // last time someone clicked "Backfill NAVs" for a fund, or clicked
@@ -424,11 +452,24 @@ export function MfUniverseSection() {
   const [uploading, setUploading] = useState(false);
   const [backfillingId, setBackfillingId] = useState<number | null>(null);
   const [recomputingAll, setRecomputingAll] = useState(false);
+  const [collapsedCategories, setCollapsedCategories] = useState<Set<MfCategory>>(new Set());
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const toggleCategory = (category: MfCategory) => {
+    setCollapsedCategories((prev) => {
+      const next = new Set(prev);
+      if (next.has(category)) {
+        next.delete(category);
+      } else {
+        next.add(category);
+      }
+      return next;
+    });
+  };
 
   const load = useCallback(async () => {
     try {
-      setFunds(await fetchMfUniverse());
+      setFunds(sortFundsForDisplay(await fetchMfUniverse()));
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load funds");
     } finally {
@@ -609,16 +650,35 @@ export function MfUniverseSection() {
                   </td>
                 </tr>
               )}
-              {funds.map((f) => (
-                <FundRow
-                  key={f.id}
-                  fund={f}
-                  onSave={handleSaveFund}
-                  onRemove={handleRemoveFund}
-                  onBackfill={handleBackfill}
-                  backfilling={backfillingId === f.id}
-                />
-              ))}
+              {funds.map((f, i) => {
+                const collapsed = collapsedCategories.has(f.category);
+                return (
+                  <Fragment key={f.id}>
+                    {(i === 0 || funds[i - 1].category !== f.category) && (
+                      <tr
+                        onClick={() => toggleCategory(f.category)}
+                        className="cursor-pointer select-none"
+                      >
+                        <td
+                          colSpan={12}
+                          className="bg-zinc-100 px-3 py-1.5 text-xs font-semibold uppercase tracking-wide text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                        >
+                          {collapsed ? "▶" : "▼"} {CATEGORY_GROUP_LABELS[f.category]}
+                        </td>
+                      </tr>
+                    )}
+                    {!collapsed && (
+                      <FundRow
+                        fund={f}
+                        onSave={handleSaveFund}
+                        onRemove={handleRemoveFund}
+                        onBackfill={handleBackfill}
+                        backfilling={backfillingId === f.id}
+                      />
+                    )}
+                  </Fragment>
+                );
+              })}
             </tbody>
           </table>
         </div>
