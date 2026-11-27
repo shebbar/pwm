@@ -1352,3 +1352,187 @@ export async function bulkUpsertMfUniverseFunds(rows: MfUniverseInput[]): Promis
     client.release();
   }
 }
+
+// --- mf_holdings: what an investor profile actually holds (migration 021) ---
+
+export type MfHoldingRow = {
+  id: number;
+  investor_profile_id: number;
+  mf_universe_id: number;
+  scheme_code: string;
+  fund_name: string;
+  category: MfCategory;
+  cap_size: MfCapSize | null;
+  is_direct: boolean;
+  units: string | null;
+  invested_value: string | null;
+  current_value: string | null;
+  xirr_pct: string | null;
+  first_transaction_date: string | null;
+  underperforming: boolean;
+  created_at: string;
+};
+
+const MF_HOLDINGS_SELECT = `
+  SELECT h.id, h.investor_profile_id, h.mf_universe_id, u.scheme_code, u.name AS fund_name,
+         u.category, u.cap_size, h.is_direct, h.units, h.invested_value, h.current_value,
+         h.xirr_pct, to_char(h.first_transaction_date, 'YYYY-MM-DD') AS first_transaction_date,
+         h.underperforming, h.created_at
+  FROM mf_holdings h
+  JOIN mf_universe u ON u.id = h.mf_universe_id`;
+
+export async function listMfHoldingsForProfile(profileId: number): Promise<MfHoldingRow[]> {
+  const { rows } = await pool.query<MfHoldingRow>(
+    `${MF_HOLDINGS_SELECT} WHERE h.investor_profile_id = $1 ORDER BY u.name`,
+    [profileId]
+  );
+  return rows;
+}
+
+/** Fields the manual add/edit form sets directly. invested_value/
+ *  current_value are entered (and stored) in Rs Lakhs here, matching
+ *  every other hand-typed amount in this app (investment_buckets, lump
+ *  sums, etc.) -- unlike the CSV bulk path below, which takes raw Rupees
+ *  straight from a CAS export and converts. xirr_pct is never set by
+ *  either import path (see F5.2 decision, 2026-11-27: no source gives a
+ *  real XIRR without a cashflow solver this app doesn't have yet) -- it
+ *  only ever comes from manual entry here, if the investor looks it up
+ *  elsewhere. */
+export type MfHoldingInput = {
+  mf_universe_id: number;
+  is_direct: boolean;
+  units: number | null;
+  invested_value: number | null;
+  current_value: number | null;
+  xirr_pct: number | null;
+  first_transaction_date: string | null;
+  underperforming: boolean;
+};
+
+export async function addMfHolding(profileId: number, input: MfHoldingInput): Promise<void> {
+  try {
+    await pool.query(
+      `INSERT INTO mf_holdings (investor_profile_id, mf_universe_id, is_direct, units, invested_value, current_value, xirr_pct, first_transaction_date, underperforming)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        profileId,
+        input.mf_universe_id,
+        input.is_direct,
+        input.units,
+        input.invested_value,
+        input.current_value,
+        input.xirr_pct,
+        input.first_transaction_date,
+        input.underperforming,
+      ]
+    );
+  } catch (err) {
+    if ((err as { code?: string }).code === "23505") {
+      throw new Error("This profile already has a holding for this fund and plan type (Direct/Regular).");
+    }
+    throw err;
+  }
+}
+
+export async function updateMfHolding(id: number, input: MfHoldingInput): Promise<void> {
+  const { rowCount } = await pool.query(
+    `UPDATE mf_holdings SET mf_universe_id = $1, is_direct = $2, units = $3, invested_value = $4,
+            current_value = $5, xirr_pct = $6, first_transaction_date = $7, underperforming = $8
+     WHERE id = $9`,
+    [
+      input.mf_universe_id,
+      input.is_direct,
+      input.units,
+      input.invested_value,
+      input.current_value,
+      input.xirr_pct,
+      input.first_transaction_date,
+      input.underperforming,
+      id,
+    ]
+  );
+  if (rowCount === 0) throw new Error(`No holding with id ${id}`);
+}
+
+export async function removeMfHolding(id: number): Promise<void> {
+  const { rowCount } = await pool.query(`DELETE FROM mf_holdings WHERE id = $1`, [id]);
+  if (rowCount === 0) throw new Error(`No holding with id ${id}`);
+}
+
+/** Bulk CSV-upload path, mirroring a MFCentral/CAS "Portfolio Details"
+ *  export -- which never includes an AMFI scheme code (confirmed against
+ *  a real CAS file, 2026-11-27), only a free-text scheme name. Each row
+ *  is matched against mf_universe by exact (trimmed, case-insensitive)
+ *  name; an unmatched or ambiguous name fails the whole upload with a
+ *  named error rather than guessing via fuzzy matching -- a holding
+ *  silently attached to the wrong fund is worse than a rejected upload.
+ *  invested_value/current_value arrive as raw Rupees (what a CAS export
+ *  actually shows) and are converted to this app's Rs-Lakhs convention
+ *  here, not by the caller.
+ *
+ *  Whole-profile replace-all, same shape as setBanksForProfile: nothing
+ *  is deleted until every row has resolved cleanly, so a bad upload
+ *  never leaves a profile with a partially-wiped holdings list. */
+export type MfHoldingCsvRow = {
+  scheme_name: string;
+  is_direct: boolean;
+  units: number;
+  invested_value: number | null;
+  current_value: number | null;
+  first_transaction_date: string | null;
+};
+
+export async function replaceMfHoldingsForProfile(
+  profileId: number,
+  rows: MfHoldingCsvRow[]
+): Promise<number> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    const resolved: { mfUniverseId: number; row: MfHoldingCsvRow }[] = [];
+    const errors: string[] = [];
+    for (const [i, row] of rows.entries()) {
+      const { rows: matches } = await client.query<{ id: number }>(
+        `SELECT id FROM mf_universe WHERE lower(trim(name)) = lower(trim($1))`,
+        [row.scheme_name]
+      );
+      if (matches.length === 0) {
+        errors.push(
+          `Row ${i + 1}: no fund named "${row.scheme_name}" in the MF universe catalog -- add it there first, then re-upload.`
+        );
+      } else if (matches.length > 1) {
+        errors.push(`Row ${i + 1}: "${row.scheme_name}" matches more than one catalog fund.`);
+      } else {
+        resolved.push({ mfUniverseId: matches[0].id, row });
+      }
+    }
+    if (errors.length > 0) {
+      throw new Error(errors.join(" "));
+    }
+
+    await client.query(`DELETE FROM mf_holdings WHERE investor_profile_id = $1`, [profileId]);
+    for (const { mfUniverseId, row } of resolved) {
+      await client.query(
+        `INSERT INTO mf_holdings (investor_profile_id, mf_universe_id, is_direct, units, invested_value, current_value, first_transaction_date)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [
+          profileId,
+          mfUniverseId,
+          row.is_direct,
+          row.units,
+          row.invested_value === null ? null : row.invested_value / 100000,
+          row.current_value === null ? null : row.current_value / 100000,
+          row.first_transaction_date,
+        ]
+      );
+    }
+    await client.query("COMMIT");
+    return resolved.length;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}

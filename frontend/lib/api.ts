@@ -884,14 +884,15 @@ export type MfUniverseFundInput = {
   is_benchmark: boolean;
 };
 
-/** mf-universe's zod .refine() validation errors (e.g. the equity-
- *  benchmark-needs-cap_size rule) come back as a flatten()'d object
- *  ({formErrors, fieldErrors}), not a plain string -- the generic
- *  `typeof err?.error === "string"` check used elsewhere in this file
- *  would silently swallow those into a useless "failed (400)" message.
- *  Scoped to mf-universe specifically since this file's other entities'
- *  add/update errors are already plain strings thrown from data.ts, not
- *  zod .flatten() shapes. */
+/** zod .refine() validation errors (e.g. mf-universe's equity-benchmark-
+ *  needs-cap_size rule, or mf-holdings' duplicate-row-in-CSV rule) come
+ *  back as a flatten()'d object ({formErrors, fieldErrors}), not a plain
+ *  string -- the generic `typeof err?.error === "string"` check used
+ *  elsewhere in this file would silently swallow those into a useless
+ *  "failed (400)" message. Used by the mf-universe and mf-holdings client
+ *  functions specifically, since this file's other entities' add/update
+ *  errors are already plain strings thrown from data.ts, not zod
+ *  .flatten() shapes. */
 function extractMfUniverseErrorMessage(err: unknown, fallback: string): string {
   const e = (err as { error?: unknown } | undefined)?.error;
   if (typeof e === "string") return e;
@@ -977,6 +978,112 @@ export async function bulkUploadMfUniverse(
   rows: Omit<MfUniverseFundInput, "is_benchmark">[]
 ): Promise<number> {
   const res = await fetch(`${apiBase()}/api/mf-universe/bulk`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ rows }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractMfUniverseErrorMessage(err, `Bulk upload failed (${res.status})`));
+  }
+  const data = (await res.json()) as { count: number };
+  return data.count;
+}
+
+// --- MF screener -- F5.2 mf_holdings (migration 021) ---
+
+export type MfHolding = {
+  id: number;
+  investor_profile_id: number;
+  mf_universe_id: number;
+  scheme_code: string;
+  fund_name: string;
+  category: MfCategory;
+  cap_size: MfCapSize | null;
+  is_direct: boolean;
+  units: string | null;
+  invested_value: string | null;
+  current_value: string | null;
+  xirr_pct: string | null;
+  first_transaction_date: string | null;
+  underperforming: boolean;
+  created_at: string;
+};
+
+/** invested_value/current_value/xirr_pct here are entered (and stored)
+ *  directly in Rs Lakhs -- this is the manual add/edit form, so it
+ *  follows this app's usual hand-typed-amount convention (same as
+ *  investment_buckets etc.), unlike the CSV bulk path below which takes
+ *  raw Rupees straight from a CAS export. */
+export type MfHoldingInput = {
+  mf_universe_id: number;
+  is_direct: boolean;
+  units: number | null;
+  invested_value: number | null;
+  current_value: number | null;
+  xirr_pct: number | null;
+  first_transaction_date: string | null;
+  underperforming: boolean;
+};
+
+export async function fetchMfHoldingsForProfile(profileId: number): Promise<MfHolding[]> {
+  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/mf-holdings`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  const data = (await res.json()) as { holdings: MfHolding[] };
+  return data.holdings;
+}
+
+export async function addMfHolding(profileId: number, input: MfHoldingInput): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/mf-holdings`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractMfUniverseErrorMessage(err, `Add holding failed (${res.status})`));
+  }
+}
+
+export async function updateMfHolding(id: number, input: MfHoldingInput): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/mf-holdings/${id}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractMfUniverseErrorMessage(err, `Update holding failed (${res.status})`));
+  }
+}
+
+export async function removeMfHolding(id: number): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/mf-holdings/${id}`, { method: "DELETE" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractMfUniverseErrorMessage(err, `Delete holding failed (${res.status})`));
+  }
+}
+
+/** rows are already-parsed CSV data, matched against the MF universe
+ *  catalog by scheme name (not scheme code -- a real CAS export never
+ *  has one) and converted from Rupees to Rs Lakhs, both server-side (see
+ *  replaceMfHoldingsForProfile in data.ts). Replaces this profile's
+ *  entire holdings list, same shape as setBanksForProfile. */
+export async function bulkUploadMfHoldings(
+  profileId: number,
+  rows: {
+    scheme_name: string;
+    is_direct: boolean;
+    units: number;
+    invested_value: number | null;
+    current_value: number | null;
+    first_transaction_date: string | null;
+  }[]
+): Promise<number> {
+  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/mf-holdings/bulk`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ rows }),

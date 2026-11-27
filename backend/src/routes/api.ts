@@ -12,6 +12,7 @@ import {
   addFdUniverseRate,
   addInvestorProfile,
   addLlmModel,
+  addMfHolding,
   addMfUniverseFund,
   approvePendingAction,
   backfillMfNavs,
@@ -31,6 +32,7 @@ import {
   listFdUniverse,
   listInvestorProfiles,
   listLlmModels,
+  listMfHoldingsForProfile,
   listMfUniverse,
   listPendingActions,
   loadFlows,
@@ -47,13 +49,16 @@ import {
   removeFdUniverseRate,
   removeInvestorProfile,
   removeLlmModel,
+  removeMfHolding,
   removeMfUniverseFund,
+  replaceMfHoldingsForProfile,
   setBanksForProfile,
   stageFdRateScrapeProposal,
   updateBank,
   updateFdDataSource,
   updateFdUniverseRate,
   updateMfDataSource,
+  updateMfHolding,
   updateMfUniverseFund,
   type BankType,
   type MfCapSize,
@@ -1054,6 +1059,104 @@ apiRouter.post("/mf-universe/:id/backfill", async (req, res) => {
     res.json({ ok: true, fetched: navs.length, inserted });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to backfill fund" });
+  }
+});
+
+// --- mf_holdings: what an investor profile actually holds (migration 021) ---
+
+const mfHoldingFields = {
+  mf_universe_id: z.number().int().positive(),
+  is_direct: z.boolean(),
+  units: z.number().positive().nullable().optional().default(null),
+  invested_value: z.number().positive().nullable().optional().default(null),
+  current_value: z.number().positive().nullable().optional().default(null),
+  xirr_pct: z.number().nullable().optional().default(null),
+  first_transaction_date: z.string().trim().min(1).nullable().optional().default(null),
+  underperforming: z.boolean().optional().default(false),
+};
+const mfHoldingSchema = z.object(mfHoldingFields);
+
+// scheme_name resolution (against mf_universe.name) happens in data.ts,
+// not here -- it needs a DB lookup, and the catalog can change between
+// page load and upload. units is required here even though the column
+// itself is nullable: a holdings row with no units isn't a real holding.
+const mfHoldingCsvRowSchema = z.object({
+  scheme_name: z.string().trim().min(1),
+  is_direct: z.boolean(),
+  units: z.number().positive(),
+  invested_value: z.number().positive().nullable().optional().default(null),
+  current_value: z.number().positive().nullable().optional().default(null),
+  first_transaction_date: z.string().trim().min(1).nullable().optional().default(null),
+});
+const bulkMfHoldingsSchema = z
+  .array(mfHoldingCsvRowSchema)
+  .min(1, "CSV must have at least one data row")
+  .refine(
+    (rows) =>
+      new Set(rows.map((r) => `${r.scheme_name.trim().toLowerCase()}|${r.is_direct}`)).size ===
+      rows.length,
+    { message: "Duplicate scheme_name + is_direct combination within the uploaded file" }
+  );
+
+apiRouter.get("/investor-profiles/:id/mf-holdings", async (req, res, next) => {
+  try {
+    res.json({ holdings: await listMfHoldingsForProfile(Number(req.params.id)) });
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.post("/investor-profiles/:id/mf-holdings", async (req, res) => {
+  const parsed = mfHoldingSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await addMfHolding(Number(req.params.id), parsed.data);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to add holding" });
+  }
+});
+
+apiRouter.put("/mf-holdings/:id", async (req, res) => {
+  const parsed = mfHoldingSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await updateMfHolding(Number(req.params.id), parsed.data);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update holding" });
+  }
+});
+
+apiRouter.delete("/mf-holdings/:id", async (req, res) => {
+  try {
+    await removeMfHolding(Number(req.params.id));
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to delete holding" });
+  }
+});
+
+// Whole-profile replace-all, same shape as PUT /investor-profiles/:id/banks
+// -- see replaceMfHoldingsForProfile (data.ts) for the name-matching and
+// Rupees-to-Lakhs conversion this does before replacing anything.
+apiRouter.post("/investor-profiles/:id/mf-holdings/bulk", async (req, res) => {
+  const parsed = bulkMfHoldingsSchema.safeParse(req.body?.rows);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    const count = await replaceMfHoldingsForProfile(Number(req.params.id), parsed.data);
+    res.json({ ok: true, count });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to upload holdings" });
   }
 });
 

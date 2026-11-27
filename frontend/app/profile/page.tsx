@@ -1,4 +1,5 @@
 import { InvestorProfilesSection } from "./InvestorProfilesSection";
+import { MfHoldingsSection } from "./MfHoldingsSection";
 
 export default function ProfilePage() {
   return (
@@ -8,8 +9,9 @@ export default function ProfilePage() {
         Who&apos;s using the MF screener (e.g. you vs. your wife), and which bank is preferred for
         each person&apos;s FD comparisons.
       </p>
-      <div className="mt-8">
+      <div className="mt-8 space-y-8">
         <InvestorProfilesSection />
+        <MfHoldingsSection />
       </div>
     </main>
   );
