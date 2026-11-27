@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { CollapsibleSection } from "@/components/CollapsibleSection";
 import {
   fetchMfDataSource,
   refreshMfDataSource,
@@ -72,20 +73,19 @@ export function DataSourcesSection() {
 
   return (
     <section>
-      <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">MF data source</h2>
-      <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-        Where MF NAV data comes from, and how stale it is. FD sourcing is per-bank -- see the
-        Banks section above. No scraper/fetcher is wired up yet -- "Refresh now" just stamps
-        today's date, it doesn't pull real numbers.
-      </p>
-
       {error && (
-        <p className="mt-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900 dark:bg-red-950/50 dark:text-red-200">
+        <p className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800 dark:border-red-900 dark:bg-red-950/50 dark:text-red-200">
           {error}
         </p>
       )}
 
-      <div className="mt-4 max-w-md rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
+      <CollapsibleSection
+        title="MF data source"
+        description={
+          'Where MF NAV data comes from, and how stale it is. FD sourcing is per-bank -- see the Banks section above. No scraper/fetcher is wired up yet -- "Refresh now" just stamps today\'s date, it doesn\'t pull real numbers.'
+        }
+      >
+      <div className="max-w-md rounded-lg border border-zinc-200 p-4 dark:border-zinc-800">
         <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-50">MF data (AMFI)</p>
         {loading ? (
           <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">Loading…</p>
@@ -170,6 +170,7 @@ export function DataSourcesSection() {
           </>
         )}
       </div>
+      </CollapsibleSection>
     </section>
   );
 }
