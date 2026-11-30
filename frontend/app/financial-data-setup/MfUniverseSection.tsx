@@ -40,6 +40,67 @@ function sortFundsForDisplay(funds: MfUniverseFund[]): MfUniverseFund[] {
   });
 }
 
+// null (no NAV within tolerance of the 3yr lookback point) sorts last
+// in a descending ranking, not first -- same "named gap, not silently
+// forced to the top" treatment used everywhere else for a null return.
+function returnSortValue(fund: MfUniverseFund): number {
+  return fund.return_3y_pct !== null ? Number(fund.return_3y_pct) : -Infinity;
+}
+
+type DisplayGroup = {
+  category: MfCategory;
+  subCategory: string | null;
+  funds: MfUniverseFund[];
+};
+
+/** When a category is "analyzed" (its header's Analyze button was
+ *  clicked), its rows re-sort by 3yr CAGR instead of the default
+ *  benchmark-first/alphabetical order. Equity further splits into
+ *  sub_category peer groups -- a flat cross-category ranking would just
+ *  be "every equity fund, then everything else" (equity structurally
+ *  out-returns debt), which doesn't help shortlist *within* a specific
+ *  style of fund -- ordered by that peer group's own best return first,
+ *  so the strongest peer group surfaces before a weaker one. Fixed
+ *  income and hybrid get one flat ranked list each instead: their
+ *  sub-categories don't carry the same "genuinely different investing
+ *  style" distinction that cap_size/sub_category does for equity. */
+function buildDisplayGroups(funds: MfUniverseFund[], analyzedCategories: Set<MfCategory>): DisplayGroup[] {
+  const groups: DisplayGroup[] = [];
+  for (const category of ["equity", "hybrid", "fixed_income"] as MfCategory[]) {
+    const categoryFunds = funds.filter((f) => f.category === category);
+    if (categoryFunds.length === 0) continue;
+
+    if (!analyzedCategories.has(category)) {
+      groups.push({ category, subCategory: null, funds: categoryFunds });
+      continue;
+    }
+
+    if (category === "equity") {
+      const bySubCategory = new Map<string, MfUniverseFund[]>();
+      for (const f of categoryFunds) {
+        const list = bySubCategory.get(f.sub_category) ?? [];
+        list.push(f);
+        bySubCategory.set(f.sub_category, list);
+      }
+      const subGroups = Array.from(bySubCategory.entries()).map(([subCategory, list]) => ({
+        subCategory,
+        funds: [...list].sort((a, b) => returnSortValue(b) - returnSortValue(a)),
+      }));
+      subGroups.sort((a, b) => returnSortValue(b.funds[0]) - returnSortValue(a.funds[0]));
+      for (const sg of subGroups) {
+        groups.push({ category, subCategory: sg.subCategory, funds: sg.funds });
+      }
+    } else {
+      groups.push({
+        category,
+        subCategory: null,
+        funds: [...categoryFunds].sort((a, b) => returnSortValue(b) - returnSortValue(a)),
+      });
+    }
+  }
+  return groups;
+}
+
 // There's no scheduler in this app -- NAV data is only as fresh as the
 // last time someone clicked "Backfill NAVs" for a fund, or clicked
 // "Refresh now" on the MF data source (which updates every curated fund
@@ -444,10 +505,23 @@ export function MfUniverseSection() {
   const [backfillingId, setBackfillingId] = useState<number | null>(null);
   const [recomputingAll, setRecomputingAll] = useState(false);
   const [collapsedCategories, setCollapsedCategories] = useState<Set<MfCategory>>(new Set());
+  const [analyzedCategories, setAnalyzedCategories] = useState<Set<MfCategory>>(new Set());
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const toggleCategory = (category: MfCategory) => {
     setCollapsedCategories((prev) => {
+      const next = new Set(prev);
+      if (next.has(category)) {
+        next.delete(category);
+      } else {
+        next.add(category);
+      }
+      return next;
+    });
+  };
+
+  const toggleAnalyzeCategory = (category: MfCategory) => {
+    setAnalyzedCategories((prev) => {
       const next = new Set(prev);
       if (next.has(category)) {
         next.delete(category);
@@ -646,13 +720,14 @@ export function MfUniverseSection() {
                   </td>
                 </tr>
               )}
-              {funds.map((f, i) => {
-                const collapsed = collapsedCategories.has(f.category);
+              {buildDisplayGroups(funds, analyzedCategories).map((group, i, allGroups) => {
+                const collapsed = collapsedCategories.has(group.category);
+                const isFirstInCategory = i === 0 || allGroups[i - 1].category !== group.category;
                 return (
-                  <Fragment key={f.id}>
-                    {(i === 0 || funds[i - 1].category !== f.category) && (
+                  <Fragment key={`${group.category}-${group.subCategory ?? "all"}`}>
+                    {isFirstInCategory && (
                       <tr
-                        onClick={() => toggleCategory(f.category)}
+                        onClick={() => toggleCategory(group.category)}
                         className="cursor-pointer select-none"
                       >
                         <td
@@ -661,22 +736,50 @@ export function MfUniverseSection() {
                         >
                           <div className="flex items-center justify-between">
                             <span>
-                              {collapsed ? "▶" : "▼"} {MF_CATEGORY_LABELS[f.category]}
+                              {collapsed ? "▶" : "▼"} {MF_CATEGORY_LABELS[group.category]}
                             </span>
-                            <span>{fundCountByCategory[f.category]} fund{fundCountByCategory[f.category] === 1 ? "" : "s"}</span>
+                            <div className="flex items-center gap-3">
+                              <span>
+                                {fundCountByCategory[group.category]} fund
+                                {fundCountByCategory[group.category] === 1 ? "" : "s"}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  toggleAnalyzeCategory(group.category);
+                                }}
+                                title="Ranks this category's funds by 3yr CAGR -- equity further split into sub-category peer groups, strongest peer group first."
+                                className="rounded border border-zinc-400 px-2 py-0.5 text-[10px] font-medium normal-case text-zinc-700 hover:bg-zinc-200 dark:border-zinc-600 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                              >
+                                {analyzedCategories.has(group.category) ? "Reset order" : "Analyze"}
+                              </button>
+                            </div>
                           </div>
                         </td>
                       </tr>
                     )}
-                    {!collapsed && (
-                      <FundRow
-                        fund={f}
-                        onSave={handleSaveFund}
-                        onRemove={handleRemoveFund}
-                        onBackfill={handleBackfill}
-                        backfilling={backfillingId === f.id}
-                      />
+                    {!collapsed && group.subCategory !== null && (
+                      <tr>
+                        <td
+                          colSpan={12}
+                          className="bg-zinc-50 px-3 py-1 text-[11px] font-medium text-zinc-500 dark:bg-zinc-900/30 dark:text-zinc-400"
+                        >
+                          {group.subCategory}
+                        </td>
+                      </tr>
                     )}
+                    {!collapsed &&
+                      group.funds.map((f) => (
+                        <FundRow
+                          key={f.id}
+                          fund={f}
+                          onSave={handleSaveFund}
+                          onRemove={handleRemoveFund}
+                          onBackfill={handleBackfill}
+                          backfilling={backfillingId === f.id}
+                        />
+                      ))}
                   </Fragment>
                 );
               })}
