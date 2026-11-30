@@ -42,7 +42,10 @@ function sortHoldingsForDisplay(holdings: MfHolding[]): MfHolding[] {
  *  both the numerator and denominator, not treated as 0). Not a real
  *  portfolio-level return any more than the per-holding number is --
  *  see computeAnnualizedReturnPct's caveat (data.ts). */
-function summarizeCategory(holdings: MfHolding[]): { totalCurrentValue: number; proxyAnnualizedReturnPct: number | null } {
+function summarizeCategory(
+  holdings: MfHolding[]
+): { totalInvestedValue: number; totalCurrentValue: number; proxyAnnualizedReturnPct: number | null } {
+  const totalInvestedValue = holdings.reduce((sum, h) => sum + (h.invested_value !== null ? Number(h.invested_value) : 0), 0);
   const totalCurrentValue = holdings.reduce((sum, h) => sum + (h.current_value !== null ? Number(h.current_value) : 0), 0);
 
   let weightedSum = 0;
@@ -55,7 +58,7 @@ function summarizeCategory(holdings: MfHolding[]): { totalCurrentValue: number; 
   }
   const proxyAnnualizedReturnPct = totalWeight > 0 ? Number((weightedSum / totalWeight).toFixed(2)) : null;
 
-  return { totalCurrentValue, proxyAnnualizedReturnPct };
+  return { totalInvestedValue, totalCurrentValue, proxyAnnualizedReturnPct };
 }
 
 function fmtNum(value: string | null, digits = 2): string {
@@ -606,9 +609,9 @@ export function MfHoldingsSection() {
                     holdings.map((h, i) => {
                       const collapsed = collapsedCategories.has(h.category);
                       const isNewGroup = i === 0 || holdings[i - 1].category !== h.category;
-                      const { totalCurrentValue, proxyAnnualizedReturnPct } = isNewGroup
+                      const { totalInvestedValue, totalCurrentValue, proxyAnnualizedReturnPct } = isNewGroup
                         ? summarizeCategory(holdings.filter((x) => x.category === h.category))
-                        : { totalCurrentValue: 0, proxyAnnualizedReturnPct: null };
+                        : { totalInvestedValue: 0, totalCurrentValue: 0, proxyAnnualizedReturnPct: null };
                       return (
                         <Fragment key={h.id}>
                           {isNewGroup && (
@@ -624,8 +627,8 @@ export function MfHoldingsSection() {
                                   <span
                                     title="Proxy annualized return: invested-value-weighted average of each holding's own annualized return, not a real portfolio XIRR."
                                   >
-                                    Current: {totalCurrentValue.toFixed(2)}L · Annualized (proxy):{" "}
-                                    {fmtPct(proxyAnnualizedReturnPct)}
+                                    Invested: {totalInvestedValue.toFixed(2)}L · Current: {totalCurrentValue.toFixed(2)}L ·{" "}
+                                    Annualized (proxy): {fmtPct(proxyAnnualizedReturnPct)}
                                   </span>
                                 </div>
                               </td>

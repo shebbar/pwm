@@ -5,6 +5,14 @@ import { AgentRunError, runAgent, runCritic, type ToolCallLog } from "../agent.j
 import { safeTokenEqual } from "../auth.js";
 import { ACTIONS_AUTH_TOKEN } from "../config.js";
 import {
+  analyzeAssetComposition,
+  analyzeBenchmarkComparison,
+  analyzeDirectVsRegular,
+  analyzeFundsReturn,
+  analyzePortfolioReturn,
+  simulateAllocationShift,
+} from "../portfolio-analysis.js";
+import {
   activateCriticLlmModel,
   activateLlmModel,
   addBanks,
@@ -1187,6 +1195,68 @@ apiRouter.post("/investor-profiles/:id/mf-holdings/bulk", async (req, res) => {
     res.json({ ok: true, count });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to upload holdings" });
+  }
+});
+
+// --- Portfolio analysis (F5.2/F3) -- deterministic functions only, no
+// LLM involved here. See portfolio-analysis.ts for scope notes (equity-
+// only benchmark comparison, hybrid excluded from the FI/equity split
+// and simulation). ---
+
+apiRouter.get("/investor-profiles/:id/analysis/direct-vs-regular", async (req, res, next) => {
+  try {
+    res.json(await analyzeDirectVsRegular(Number(req.params.id)));
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.get("/investor-profiles/:id/analysis/portfolio-return", async (req, res, next) => {
+  try {
+    res.json(await analyzePortfolioReturn(Number(req.params.id)));
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.get("/investor-profiles/:id/analysis/funds-return", async (req, res, next) => {
+  try {
+    res.json({ funds: await analyzeFundsReturn(Number(req.params.id)) });
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.get("/investor-profiles/:id/analysis/benchmark-comparison", async (req, res, next) => {
+  try {
+    res.json(await analyzeBenchmarkComparison(Number(req.params.id)));
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.get("/investor-profiles/:id/analysis/composition", async (req, res, next) => {
+  try {
+    res.json(await analyzeAssetComposition(Number(req.params.id)));
+  } catch (e) {
+    next(e);
+  }
+});
+
+const simulateAllocationQuerySchema = z.object({
+  fixed_income_pct: z.coerce.number().min(0).max(100),
+});
+
+apiRouter.get("/investor-profiles/:id/analysis/simulate-allocation", async (req, res) => {
+  const parsed = simulateAllocationQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    res.json(await simulateAllocationShift(Number(req.params.id), parsed.data.fixed_income_pct));
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to run simulation" });
   }
 });
 
