@@ -7,6 +7,7 @@ import { ACTIONS_AUTH_TOKEN } from "../config.js";
 import {
   analyzeAssetComposition,
   analyzeBenchmarkComparison,
+  analyzeCategoryBreakdown,
   analyzeDirectVsRegular,
   analyzeFundsReturn,
   analyzePortfolioReturn,
@@ -1202,6 +1203,14 @@ apiRouter.post("/investor-profiles/:id/mf-holdings/bulk", async (req, res) => {
 // LLM involved here. See portfolio-analysis.ts for scope notes (equity-
 // only benchmark comparison, hybrid excluded from the FI/equity split
 // and simulation). ---
+
+apiRouter.get("/investor-profiles/:id/analysis/category-breakdown", async (req, res, next) => {
+  try {
+    res.json(await analyzeCategoryBreakdown(Number(req.params.id)));
+  } catch (e) {
+    next(e);
+  }
+});
 
 apiRouter.get("/investor-profiles/:id/analysis/direct-vs-regular", async (req, res, next) => {
   try {

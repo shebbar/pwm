@@ -26,6 +26,44 @@ function sumCurrent(holdings: MfHoldingRow[]): number {
   return holdings.reduce((sum, h) => sum + (h.current_value !== null ? Number(h.current_value) : 0), 0);
 }
 
+export type CategoryBreakdown = {
+  equity_current_value: number;
+  fixed_income_current_value: number;
+  hybrid_current_value: number;
+  total_current_value: number;
+  equity_pct: number | null;
+  fixed_income_pct: number | null;
+  hybrid_pct: number | null;
+};
+
+/** By current value, not invested value -- composition of what the
+ *  portfolio is worth today, not what was put in (contrast with
+ *  analyzeAssetComposition below, which is deliberately by invested
+ *  value for the allocation-shift simulation it feeds). All three
+ *  categories here, not a 2-bucket equity/fixed_income split -- there's
+ *  no simulation downstream of this one that needs hybrid excluded. */
+export async function analyzeCategoryBreakdown(profileId: number): Promise<CategoryBreakdown> {
+  const holdings = await listMfHoldingsForProfile(profileId);
+  const equity_current_value = Number(sumCurrent(holdings.filter((h) => h.category === "equity")).toFixed(2));
+  const fixed_income_current_value = Number(
+    sumCurrent(holdings.filter((h) => h.category === "fixed_income")).toFixed(2)
+  );
+  const hybrid_current_value = Number(sumCurrent(holdings.filter((h) => h.category === "hybrid")).toFixed(2));
+  const total_current_value = Number(
+    (equity_current_value + fixed_income_current_value + hybrid_current_value).toFixed(2)
+  );
+  const pct = (v: number) => (total_current_value > 0 ? Number(((v / total_current_value) * 100).toFixed(2)) : null);
+  return {
+    equity_current_value,
+    fixed_income_current_value,
+    hybrid_current_value,
+    total_current_value,
+    equity_pct: pct(equity_current_value),
+    fixed_income_pct: pct(fixed_income_current_value),
+    hybrid_pct: pct(hybrid_current_value),
+  };
+}
+
 export type DirectVsRegularSummary = {
   direct_count: number;
   regular_count: number;
