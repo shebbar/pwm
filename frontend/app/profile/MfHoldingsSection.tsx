@@ -5,18 +5,27 @@ import { CollapsibleSection } from "@/components/CollapsibleSection";
 import {
   addMfHolding,
   bulkUploadMfHoldings,
+  fetchBenchmarkComparison,
+  fetchCategoryBreakdown,
+  fetchDirectVsRegular,
   fetchInvestorProfiles,
   fetchMfHoldingsForProfile,
   fetchMfUniverse,
+  fetchPortfolioReturn,
   MF_CAP_SIZE_LABELS,
   MF_CATEGORY_LABELS,
   removeMfHolding,
   updateMfHolding,
+  type BenchmarkComparisonResult,
+  type CategoryBreakdown,
+  type BenchmarkComparisonEntry,
+  type DirectVsRegularSummary,
   type InvestorProfile,
   type MfCategory,
   type MfHolding,
   type MfHoldingInput,
   type MfUniverseFund,
+  type PortfolioReturnSummary,
 } from "@/lib/api";
 
 // Same Equity/Hybrid/Fixed Income order as MfUniverseSection's own
@@ -67,6 +76,61 @@ function fmtNum(value: string | null, digits = 2): string {
 
 function fmtPct(value: number | null): string {
   return value === null ? "—" : `${value.toFixed(2)}%`;
+}
+
+function BenchmarkTable({
+  title,
+  entries,
+  tone,
+}: {
+  title: string;
+  entries: BenchmarkComparisonEntry[];
+  tone: "positive" | "negative";
+}) {
+  return (
+    <div>
+      <h4 className="text-xs font-semibold uppercase tracking-wide text-zinc-500">{title}</h4>
+      {entries.length === 0 ? (
+        <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">None.</p>
+      ) : (
+        <div className="mt-2 overflow-x-auto">
+          <table className="min-w-full divide-y divide-zinc-200 text-sm dark:divide-zinc-800">
+            <thead>
+              <tr>
+                <th className="px-2 py-1 text-left font-medium text-zinc-600 dark:text-zinc-400">Fund</th>
+                <th className="px-2 py-1 text-left font-medium text-zinc-600 dark:text-zinc-400">Fund 3yr</th>
+                <th className="px-2 py-1 text-left font-medium text-zinc-600 dark:text-zinc-400">Benchmark</th>
+                <th className="px-2 py-1 text-left font-medium text-zinc-600 dark:text-zinc-400">Benchmark 3yr</th>
+                <th className="px-2 py-1 text-left font-medium text-zinc-600 dark:text-zinc-400">Delta</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+              {entries.map((e, i) => (
+                <tr key={i}>
+                  <td className="px-2 py-1">{e.fund_name}</td>
+                  <td className="px-2 py-1 text-zinc-500 dark:text-zinc-400">{e.fund_return_3y_pct.toFixed(2)}%</td>
+                  <td className="px-2 py-1 text-zinc-500 dark:text-zinc-400">{e.benchmark_name}</td>
+                  <td className="px-2 py-1 text-zinc-500 dark:text-zinc-400">
+                    {e.benchmark_return_3y_pct.toFixed(2)}%
+                  </td>
+                  <td
+                    className={`px-2 py-1 ${
+                      tone === "positive"
+                        ? "text-emerald-700 dark:text-emerald-400"
+                        : "text-red-700 dark:text-red-400"
+                    }`}
+                  >
+                    {e.delta_pct >= 0 ? "+" : ""}
+                    {e.delta_pct.toFixed(2)}%
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
 }
 
 function emptyHoldingForm(defaultFundId: number | null): MfHoldingInput {
@@ -398,6 +462,14 @@ export function MfHoldingsSection() {
   const [collapsedCategories, setCollapsedCategories] = useState<Set<MfCategory>>(new Set());
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  const [analysis, setAnalysis] = useState<{
+    portfolioReturn: PortfolioReturnSummary;
+    categoryBreakdown: CategoryBreakdown;
+    directVsRegular: DirectVsRegularSummary;
+    benchmarkComparison: BenchmarkComparisonResult;
+  } | null>(null);
+  const [analyzing, setAnalyzing] = useState(false);
+
   const toggleCategory = (category: MfCategory) => {
     setCollapsedCategories((prev) => {
       const next = new Set(prev);
@@ -444,7 +516,27 @@ export function MfHoldingsSection() {
 
   useEffect(() => {
     if (selectedProfileId !== "") void loadHoldings(selectedProfileId);
+    setAnalysis(null);
   }, [selectedProfileId, loadHoldings]);
+
+  const handleAnalyze = async () => {
+    if (selectedProfileId === "") return;
+    setAnalyzing(true);
+    setError(null);
+    try {
+      const [portfolioReturn, categoryBreakdown, directVsRegular, benchmarkComparison] = await Promise.all([
+        fetchPortfolioReturn(selectedProfileId),
+        fetchCategoryBreakdown(selectedProfileId),
+        fetchDirectVsRegular(selectedProfileId),
+        fetchBenchmarkComparison(selectedProfileId),
+      ]);
+      setAnalysis({ portfolioReturn, categoryBreakdown, directVsRegular, benchmarkComparison });
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Failed to analyze portfolio");
+    } finally {
+      setAnalyzing(false);
+    }
+  };
 
   const handleAddHolding = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -649,6 +741,109 @@ export function MfHoldingsSection() {
                 </tbody>
               </table>
             </div>
+
+            <div className="mt-4">
+              <button
+                type="button"
+                disabled={analyzing}
+                onClick={handleAnalyze}
+                className="rounded-lg bg-zinc-900 px-4 py-2 text-sm font-medium text-white hover:bg-zinc-800 disabled:opacity-60 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-white"
+              >
+                {analyzing ? "Analyzing…" : "Analyze my Portfolio"}
+              </button>
+            </div>
+
+            {analysis && (
+              <div className="mt-4 space-y-6 rounded-xl border border-zinc-200 p-4 dark:border-zinc-800">
+                <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">Results</h3>
+
+                <div>
+                  <h4 className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+                    Portfolio return
+                  </h4>
+                  <div className="mt-2 grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <div>
+                      <div className="text-xs text-zinc-500 dark:text-zinc-400">Invested</div>
+                      <div className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                        {analysis.portfolioReturn.total_invested_value.toFixed(2)}L
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-zinc-500 dark:text-zinc-400">Current</div>
+                      <div className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                        {analysis.portfolioReturn.total_current_value.toFixed(2)}L
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-zinc-500 dark:text-zinc-400">Absolute return</div>
+                      <div className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                        {analysis.portfolioReturn.absolute_return_pct !== null
+                          ? `${analysis.portfolioReturn.absolute_return_pct.toFixed(2)}%`
+                          : "—"}{" "}
+                        ({analysis.portfolioReturn.absolute_return_amt >= 0 ? "+" : ""}
+                        {analysis.portfolioReturn.absolute_return_amt.toFixed(2)}L)
+                      </div>
+                    </div>
+                    <div title="Proxy only, not a real portfolio XIRR -- see F5.2 design notes">
+                      <div className="text-xs text-zinc-500 dark:text-zinc-400">Annualized (proxy)</div>
+                      <div className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                        {analysis.portfolioReturn.proxy_annualized_return_pct !== null
+                          ? `${analysis.portfolioReturn.proxy_annualized_return_pct.toFixed(2)}%`
+                          : "—"}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <h4 className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+                    Category breakdown (current value)
+                  </h4>
+                  <div className="mt-2 grid grid-cols-3 gap-3">
+                    <div>
+                      <div className="text-xs text-zinc-500 dark:text-zinc-400">Equity</div>
+                      <div className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                        {analysis.categoryBreakdown.equity_current_value.toFixed(2)}L (
+                        {analysis.categoryBreakdown.equity_pct ?? "—"}%)
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-zinc-500 dark:text-zinc-400">Hybrid</div>
+                      <div className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                        {analysis.categoryBreakdown.hybrid_current_value.toFixed(2)}L (
+                        {analysis.categoryBreakdown.hybrid_pct ?? "—"}%)
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-zinc-500 dark:text-zinc-400">Fixed Income</div>
+                      <div className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                        {analysis.categoryBreakdown.fixed_income_current_value.toFixed(2)}L (
+                        {analysis.categoryBreakdown.fixed_income_pct ?? "—"}%)
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <h4 className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+                    Direct vs. Regular
+                  </h4>
+                  <p className="mt-2 text-sm text-zinc-700 dark:text-zinc-300">
+                    {analysis.directVsRegular.direct_count} of {analysis.directVsRegular.total_count} funds are
+                    in Direct plans ({analysis.directVsRegular.regular_count} in Regular).
+                  </p>
+                </div>
+
+                <BenchmarkTable title="Beating benchmark" entries={analysis.benchmarkComparison.beating} tone="positive" />
+                <BenchmarkTable title="Lagging benchmark" entries={analysis.benchmarkComparison.lagging} tone="negative" />
+                {analysis.benchmarkComparison.excluded_count > 0 && (
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    {analysis.benchmarkComparison.excluded_count} fund(s) excluded from the benchmark comparison --
+                    missing a 3yr return or no benchmark derivable yet.
+                  </p>
+                )}
+              </div>
+            )}
 
             <h3 className="mt-6 text-sm font-semibold text-zinc-900 dark:text-zinc-100">
               Add a holding

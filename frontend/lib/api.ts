@@ -1168,6 +1168,81 @@ export async function recordSipInstallment(ongoingSipId: number, paymentDate: st
   }
 }
 
+// --- MF screener -- F5.2 portfolio analysis (backend/src/portfolio-analysis.ts) ---
+// Deterministic functions only, no LLM involved anywhere in this section.
+
+export type PortfolioReturnSummary = {
+  total_invested_value: number;
+  total_current_value: number;
+  absolute_return_pct: number | null;
+  absolute_return_amt: number;
+  proxy_annualized_return_pct: number | null;
+};
+
+export async function fetchPortfolioReturn(profileId: number): Promise<PortfolioReturnSummary> {
+  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/analysis/portfolio-return`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  return res.json();
+}
+
+export type CategoryBreakdown = {
+  equity_current_value: number;
+  fixed_income_current_value: number;
+  hybrid_current_value: number;
+  total_current_value: number;
+  equity_pct: number | null;
+  fixed_income_pct: number | null;
+  hybrid_pct: number | null;
+};
+
+export async function fetchCategoryBreakdown(profileId: number): Promise<CategoryBreakdown> {
+  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/analysis/category-breakdown`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  return res.json();
+}
+
+export type DirectVsRegularSummary = {
+  direct_count: number;
+  regular_count: number;
+  total_count: number;
+};
+
+export async function fetchDirectVsRegular(profileId: number): Promise<DirectVsRegularSummary> {
+  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/analysis/direct-vs-regular`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  return res.json();
+}
+
+export type BenchmarkComparisonEntry = {
+  fund_name: string;
+  category: MfCategory;
+  cap_size: MfCapSize | null;
+  fund_return_3y_pct: number;
+  benchmark_name: string;
+  benchmark_return_3y_pct: number;
+  delta_pct: number;
+};
+
+export type BenchmarkComparisonResult = {
+  beating: BenchmarkComparisonEntry[];
+  lagging: BenchmarkComparisonEntry[];
+  excluded_count: number;
+};
+
+export async function fetchBenchmarkComparison(profileId: number): Promise<BenchmarkComparisonResult> {
+  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/analysis/benchmark-comparison`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  return res.json();
+}
+
 /** Triggered only by the "Get a second opinion" button in the chat UI.
  *  Returns the new critique run (its `reply` is the critique text itself,
  *  ready to render as its own card). */
