@@ -1018,6 +1018,7 @@ export type MfHolding = {
   first_transaction_date: string | null;
   underperforming: boolean;
   created_at: string;
+  annualized_return_pct: number | null;
 };
 
 /** invested_value/xirr_pct here are entered (and stored) directly in Rs

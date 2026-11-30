@@ -566,6 +566,11 @@ export function MfUniverseSection() {
     );
   }
 
+  const fundCountByCategory = funds.reduce(
+    (counts, f) => ({ ...counts, [f.category]: (counts[f.category] ?? 0) + 1 }),
+    {} as Partial<Record<MfCategory, number>>
+  );
+
   return (
     <section>
       {error && (
@@ -654,7 +659,12 @@ export function MfUniverseSection() {
                           colSpan={12}
                           className="bg-zinc-100 px-3 py-1.5 text-xs font-semibold uppercase tracking-wide text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800"
                         >
-                          {collapsed ? "▶" : "▼"} {MF_CATEGORY_LABELS[f.category]}
+                          <div className="flex items-center justify-between">
+                            <span>
+                              {collapsed ? "▶" : "▼"} {MF_CATEGORY_LABELS[f.category]}
+                            </span>
+                            <span>{fundCountByCategory[f.category]} fund{fundCountByCategory[f.category] === 1 ? "" : "s"}</span>
+                          </div>
                         </td>
                       </tr>
                     )}

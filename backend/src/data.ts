@@ -1312,6 +1312,53 @@ export async function recomputeMfReturns(mfUniverseId: number, db: Queryable = p
   );
 }
 
+/** One-off version of the fixed RETURN_PERIODS above, for an arbitrary
+ *  N-month lookback (e.g. "return over the last 27 months") rather than
+ *  one of the 5 fixed columns -- not persisted anywhere, just computed
+ *  on demand. Same lookback-days formula as RETURN_PERIODS (floor(months
+ *  * 365/12) -- floor, not round, confirmed by cross-checking against
+ *  the live API: round(6 * 365/12) = 183, one day off from
+ *  RETURN_PERIODS' hardcoded 182 for 6 months, while floor reproduces
+ *  all 5 of 30/182/365/1095/1825 at months=1/6/12/36/60 exactly) and the
+ *  same "on or before, within NAV_DATE_TOLERANCE_DAYS" gap tolerance --
+ *  a real gap still yields null, not a wrong number. Annualized (CAGR)
+ *  for periods over a year, plain point-to-point otherwise, matching
+ *  the existing convention (3y/5y are CAGR, 1mo/6m/1y are plain) rather
+ *  than inventing a different rule for custom periods. Keyed by
+ *  scheme_code (not mf_universe_id) since that's the identifier a
+ *  caller outside this file actually has. */
+export async function calculateCustomPeriodReturn(
+  schemeCode: string,
+  months: number
+): Promise<number | null> {
+  if (!Number.isInteger(months) || months < 1 || months > 60) {
+    throw new Error("months must be an integer between 1 and 60.");
+  }
+  const { rows } = await pool.query<{ id: number }>(
+    `SELECT id FROM mf_universe WHERE scheme_code = $1`,
+    [schemeCode]
+  );
+  if (rows.length === 0) {
+    throw new Error(`No fund with scheme_code "${schemeCode}" in the MF universe catalog.`);
+  }
+  const mfUniverseId = rows[0].id;
+
+  const latest = await getLatestNav(mfUniverseId, pool);
+  if (!latest) return null;
+
+  const lookbackDays = Math.floor(months * (365 / 12));
+  const target = new Date(latest.navDate.getTime() - lookbackDays * MS_PER_DAY);
+  const found = await findNavOnOrBefore(pool, mfUniverseId, target);
+  if (!found || Math.abs(found.navDate.getTime() - target.getTime()) / MS_PER_DAY > NAV_DATE_TOLERANCE_DAYS) {
+    return null;
+  }
+
+  const ratio = latest.nav / found.nav;
+  const annualizeYears = months > 12 ? months / 12 : null;
+  const pct = annualizeYears ? (Math.pow(ratio, 1 / annualizeYears) - 1) * 100 : (ratio - 1) * 100;
+  return Number(pct.toFixed(2));
+}
+
 /** Keeps every holding of this fund (across every investor profile) in
  *  sync with its latest known NAV -- current_value = units * latest NAV,
  *  converted to this app's Rs-Lakhs convention. Never trusted from an
@@ -1467,6 +1514,7 @@ export type MfHoldingRow = {
   first_transaction_date: string | null;
   underperforming: boolean;
   created_at: string;
+  annualized_return_pct: number | null;
 };
 
 const MF_HOLDINGS_SELECT = `
@@ -1477,12 +1525,44 @@ const MF_HOLDINGS_SELECT = `
   FROM mf_holdings h
   JOIN mf_universe u ON u.id = h.mf_universe_id`;
 
+/** Proxy for a holding's own annualized return, from first_transaction_
+ *  date -- NOT a real XIRR (see F5.2, 2026-11-27 decision not to build a
+ *  cashflow solver): assumes the whole invested_value went in on a
+ *  single date, which is wrong for a SIP or multiple purchase lots
+ *  merged into one holding row (see the "combine lots" decision). Still
+ *  strictly more useful than the plain, non-annualized absolute return
+ *  for comparing holdings of different ages. Null whenever any input is
+ *  missing or the holding period isn't positive, not a divide-by-zero
+ *  or negative-base NaN. */
+function computeAnnualizedReturnPct(
+  currentValue: string | null,
+  investedValue: string | null,
+  firstTransactionDate: string | null
+): number | null {
+  if (currentValue === null || investedValue === null || firstTransactionDate === null) return null;
+  const current = Number(currentValue);
+  const invested = Number(investedValue);
+  if (invested <= 0) return null;
+  const daysHeld = (Date.now() - new Date(firstTransactionDate).getTime()) / (24 * 60 * 60 * 1000);
+  if (daysHeld <= 0) return null;
+  const yearsHeld = daysHeld / 365;
+  const pct = (Math.pow(current / invested, 1 / yearsHeld) - 1) * 100;
+  return Number(pct.toFixed(2));
+}
+
 export async function listMfHoldingsForProfile(profileId: number): Promise<MfHoldingRow[]> {
-  const { rows } = await pool.query<MfHoldingRow>(
+  const { rows } = await pool.query<Omit<MfHoldingRow, "annualized_return_pct">>(
     `${MF_HOLDINGS_SELECT} WHERE h.investor_profile_id = $1 ORDER BY u.name`,
     [profileId]
   );
-  return rows;
+  return rows.map((row) => ({
+    ...row,
+    annualized_return_pct: computeAnnualizedReturnPct(
+      row.current_value,
+      row.invested_value,
+      row.first_transaction_date
+    ),
+  }));
 }
 
 /** Fields the manual add/edit form sets directly. invested_value is

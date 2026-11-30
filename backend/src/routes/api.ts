@@ -17,6 +17,7 @@ import {
   approvePendingAction,
   backfillMfNavs,
   bulkUpsertMfUniverseFunds,
+  calculateCustomPeriodReturn,
   filterLumps,
   getAgentRun,
   getAgentRunStats,
@@ -1037,6 +1038,33 @@ apiRouter.post("/mf-universe/recompute-returns", async (_req, res) => {
     res.json({ ok: true, count });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to recompute returns" });
+  }
+});
+
+const customReturnQuerySchema = z.object({
+  months: z.coerce.number().int().min(1).max(60),
+});
+
+// Arbitrary N-month lookback, not one of the 5 fixed return columns --
+// see calculateCustomPeriodReturn (data.ts) for the lookback-days
+// formula and gap tolerance it shares with those columns.
+apiRouter.get("/mf-universe/:id/custom-return", async (req, res) => {
+  const id = Number(req.params.id);
+  const parsed = customReturnQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    const fund = await getMfUniverseFundById(id);
+    if (!fund) {
+      res.status(404).json({ error: `No fund with id ${id}` });
+      return;
+    }
+    const returnPct = await calculateCustomPeriodReturn(fund.scheme_code, parsed.data.months);
+    res.json({ scheme_code: fund.scheme_code, months: parsed.data.months, return_pct: returnPct });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to calculate return" });
   }
 });
 

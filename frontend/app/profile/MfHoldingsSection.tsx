@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { CollapsibleSection } from "@/components/CollapsibleSection";
 import {
   addMfHolding,
@@ -13,13 +13,57 @@ import {
   removeMfHolding,
   updateMfHolding,
   type InvestorProfile,
+  type MfCategory,
   type MfHolding,
   type MfHoldingInput,
   type MfUniverseFund,
 } from "@/lib/api";
 
+// Same Equity/Hybrid/Fixed Income order as MfUniverseSection's own
+// category grouping, for visual consistency between the two tables.
+const CATEGORY_DISPLAY_ORDER: Record<MfCategory, number> = {
+  equity: 0,
+  hybrid: 1,
+  fixed_income: 2,
+};
+
+function sortHoldingsForDisplay(holdings: MfHolding[]): MfHolding[] {
+  return [...holdings].sort((a, b) => {
+    const categoryDiff = CATEGORY_DISPLAY_ORDER[a.category] - CATEGORY_DISPLAY_ORDER[b.category];
+    if (categoryDiff !== 0) return categoryDiff;
+    return a.fund_name.localeCompare(b.fund_name);
+  });
+}
+
+/** Category-level rollup for the group header -- total current_value
+ *  (unknowns contribute 0, not excluded) and a proxy annualized return
+ *  that's an invested-value-weighted average of each holding's own
+ *  annualized_return_pct (holdings missing that value are excluded from
+ *  both the numerator and denominator, not treated as 0). Not a real
+ *  portfolio-level return any more than the per-holding number is --
+ *  see computeAnnualizedReturnPct's caveat (data.ts). */
+function summarizeCategory(holdings: MfHolding[]): { totalCurrentValue: number; proxyAnnualizedReturnPct: number | null } {
+  const totalCurrentValue = holdings.reduce((sum, h) => sum + (h.current_value !== null ? Number(h.current_value) : 0), 0);
+
+  let weightedSum = 0;
+  let totalWeight = 0;
+  for (const h of holdings) {
+    if (h.annualized_return_pct === null || h.invested_value === null) continue;
+    const weight = Number(h.invested_value);
+    weightedSum += h.annualized_return_pct * weight;
+    totalWeight += weight;
+  }
+  const proxyAnnualizedReturnPct = totalWeight > 0 ? Number((weightedSum / totalWeight).toFixed(2)) : null;
+
+  return { totalCurrentValue, proxyAnnualizedReturnPct };
+}
+
 function fmtNum(value: string | null, digits = 2): string {
   return value === null ? "—" : Number(value).toFixed(digits);
+}
+
+function fmtPct(value: number | null): string {
+  return value === null ? "—" : `${value.toFixed(2)}%`;
 }
 
 function emptyHoldingForm(defaultFundId: number | null): MfHoldingInput {
@@ -220,6 +264,7 @@ function HoldingRow({
         <td className="px-3 py-2 text-zinc-500 dark:text-zinc-400">
           {holding.xirr_pct === null ? "—" : `${Number(holding.xirr_pct).toFixed(2)}%`}
         </td>
+        <td className="px-3 py-2 text-zinc-500 dark:text-zinc-400">{fmtPct(holding.annualized_return_pct)}</td>
         <td className="px-3 py-2 text-zinc-500 dark:text-zinc-400">
           {holding.first_transaction_date ?? "—"}
         </td>
@@ -245,7 +290,7 @@ function HoldingRow({
 
   return (
     <tr>
-      <td className="px-3 py-2" colSpan={9}>
+      <td className="px-3 py-2" colSpan={10}>
         <div className="grid gap-2 sm:grid-cols-4">
           <select
             value={form.mf_universe_id}
@@ -347,7 +392,20 @@ export function MfHoldingsSection() {
   const [form, setForm] = useState<MfHoldingInput>(emptyHoldingForm(null));
   const [adding, setAdding] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [collapsedCategories, setCollapsedCategories] = useState<Set<MfCategory>>(new Set());
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const toggleCategory = (category: MfCategory) => {
+    setCollapsedCategories((prev) => {
+      const next = new Set(prev);
+      if (next.has(category)) {
+        next.delete(category);
+      } else {
+        next.add(category);
+      }
+      return next;
+    });
+  };
 
   const load = useCallback(async () => {
     try {
@@ -373,7 +431,7 @@ export function MfHoldingsSection() {
   const loadHoldings = useCallback(async (profileId: number) => {
     setLoadingHoldings(true);
     try {
-      setHoldings(await fetchMfHoldingsForProfile(profileId));
+      setHoldings(sortHoldingsForDisplay(await fetchMfHoldingsForProfile(profileId)));
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load holdings");
     } finally {
@@ -519,6 +577,12 @@ export function MfHoldingsSection() {
                       Current (L)
                     </th>
                     <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">XIRR</th>
+                    <th
+                      className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400"
+                      title="Proxy only, not a real XIRR -- assumes the whole invested amount went in on the first transaction date."
+                    >
+                      Annualized
+                    </th>
                     <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
                       First txn
                     </th>
@@ -528,26 +592,56 @@ export function MfHoldingsSection() {
                 <tbody className="divide-y divide-zinc-100 bg-white dark:divide-zinc-800 dark:bg-zinc-950">
                   {loadingHoldings ? (
                     <tr>
-                      <td colSpan={10} className="px-3 py-4 text-center text-zinc-400 dark:text-zinc-500">
+                      <td colSpan={11} className="px-3 py-4 text-center text-zinc-400 dark:text-zinc-500">
                         Loading…
                       </td>
                     </tr>
                   ) : holdings.length === 0 ? (
                     <tr>
-                      <td colSpan={10} className="px-3 py-4 text-center text-zinc-400 dark:text-zinc-500">
+                      <td colSpan={11} className="px-3 py-4 text-center text-zinc-400 dark:text-zinc-500">
                         No holdings yet for this profile.
                       </td>
                     </tr>
                   ) : (
-                    holdings.map((h) => (
-                      <HoldingRow
-                        key={h.id}
-                        holding={h}
-                        funds={funds}
-                        onSave={handleSaveHolding}
-                        onRemove={handleRemoveHolding}
-                      />
-                    ))
+                    holdings.map((h, i) => {
+                      const collapsed = collapsedCategories.has(h.category);
+                      const isNewGroup = i === 0 || holdings[i - 1].category !== h.category;
+                      const { totalCurrentValue, proxyAnnualizedReturnPct } = isNewGroup
+                        ? summarizeCategory(holdings.filter((x) => x.category === h.category))
+                        : { totalCurrentValue: 0, proxyAnnualizedReturnPct: null };
+                      return (
+                        <Fragment key={h.id}>
+                          {isNewGroup && (
+                            <tr onClick={() => toggleCategory(h.category)} className="cursor-pointer select-none">
+                              <td
+                                colSpan={11}
+                                className="bg-zinc-100 px-3 py-1.5 text-xs font-semibold uppercase tracking-wide text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                              >
+                                <div className="flex items-center justify-between">
+                                  <span>
+                                    {collapsed ? "▶" : "▼"} {MF_CATEGORY_LABELS[h.category]}
+                                  </span>
+                                  <span
+                                    title="Proxy annualized return: invested-value-weighted average of each holding's own annualized return, not a real portfolio XIRR."
+                                  >
+                                    Current: {totalCurrentValue.toFixed(2)}L · Annualized (proxy):{" "}
+                                    {fmtPct(proxyAnnualizedReturnPct)}
+                                  </span>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                          {!collapsed && (
+                            <HoldingRow
+                              holding={h}
+                              funds={funds}
+                              onSave={handleSaveHolding}
+                              onRemove={handleRemoveHolding}
+                            />
+                          )}
+                        </Fragment>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
