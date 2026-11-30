@@ -1721,3 +1721,138 @@ export async function replaceMfHoldingsForProfile(
     client.release();
   }
 }
+
+// --- ongoing_sips: recurring SIP plans + their monthly ledger (migration 023) ---
+
+export type OngoingSipRow = {
+  id: number;
+  mf_holdings_id: number;
+  fund_name: string;
+  is_direct: boolean;
+  monthly_amount: string;
+  start_date: string;
+  is_active: boolean;
+  created_at: string;
+  total_sip_so_far: string;
+  next_due_date: string;
+};
+
+const ONGOING_SIPS_SELECT = `
+  SELECT s.id, s.mf_holdings_id, u.name AS fund_name, h.is_direct, s.monthly_amount,
+         to_char(s.start_date, 'YYYY-MM-DD') AS start_date, s.is_active, s.created_at,
+         COALESCE(SUM(i.amount), 0) AS total_sip_so_far,
+         to_char(COALESCE(MAX(i.payment_date), s.start_date) + INTERVAL '1 month', 'YYYY-MM-DD') AS next_due_date
+  FROM ongoing_sips s
+  JOIN mf_holdings h ON h.id = s.mf_holdings_id
+  JOIN mf_universe u ON u.id = h.mf_universe_id
+  LEFT JOIN sip_installments i ON i.ongoing_sip_id = s.id`;
+
+export async function listOngoingSipsForProfile(profileId: number): Promise<OngoingSipRow[]> {
+  const { rows } = await pool.query<OngoingSipRow>(
+    `${ONGOING_SIPS_SELECT}
+     WHERE h.investor_profile_id = $1
+     GROUP BY s.id, u.name, h.is_direct, s.monthly_amount, s.start_date, s.is_active, s.created_at
+     ORDER BY u.name`,
+    [profileId]
+  );
+  return rows;
+}
+
+/** Records one monthly payment against a plan -- shared by both
+ *  createOngoingSip (the plan's first installment) and
+ *  recordSipInstallment (every month after), so "set up a SIP" and
+ *  "record next month" can never drift into different behavior. Buys
+ *  units at the NAV on or before paymentDate (same NAV_DATE_TOLERANCE_
+ *  DAYS tolerance as the return columns) and adds them to the
+ *  holding's units alongside the invested_value bump -- current_value
+ *  is recomputed afterward so it reflects the new money immediately,
+ *  not just invested_value. A fund with no NAV data that close yet
+ *  still gets the payment recorded; units_bought is null in that case
+ *  (a named gap, not a reason to block recording real money paid in). */
+async function applyInstallment(
+  client: Queryable,
+  ongoingSipId: number,
+  mfHoldingsId: number,
+  paymentDate: string,
+  amount: number
+): Promise<void> {
+  const { rows: holdingRows } = await client.query(`SELECT mf_universe_id FROM mf_holdings WHERE id = $1`, [
+    mfHoldingsId,
+  ]);
+  if (holdingRows.length === 0) throw new Error(`No holding with id ${mfHoldingsId}`);
+  const mfUniverseId = Number(holdingRows[0].mf_universe_id);
+
+  const found = await findNavOnOrBefore(client, mfUniverseId, new Date(paymentDate));
+  const unitsBought =
+    found && Math.abs(found.navDate.getTime() - new Date(paymentDate).getTime()) / MS_PER_DAY <= NAV_DATE_TOLERANCE_DAYS
+      ? Number(((amount * 100000) / found.nav).toFixed(4))
+      : null;
+
+  try {
+    await client.query(
+      `INSERT INTO sip_installments (ongoing_sip_id, payment_date, amount, units_bought)
+       VALUES ($1, $2, $3, $4)`,
+      [ongoingSipId, paymentDate, amount, unitsBought]
+    );
+  } catch (err) {
+    if ((err as { code?: string }).code === "23505") {
+      throw new Error(`A payment is already recorded for ${paymentDate} on this SIP.`);
+    }
+    throw err;
+  }
+
+  await client.query(
+    `UPDATE mf_holdings
+     SET invested_value = COALESCE(invested_value, 0) + $1,
+         units = COALESCE(units, 0) + COALESCE($2::numeric, 0)
+     WHERE id = $3`,
+    [amount, unitsBought, mfHoldingsId]
+  );
+  await recomputeHoldingsCurrentValue(mfUniverseId, client);
+}
+
+export async function createOngoingSip(
+  mfHoldingsId: number,
+  monthlyAmount: number,
+  startDate: string
+): Promise<number> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query<{ id: number }>(
+      `INSERT INTO ongoing_sips (mf_holdings_id, monthly_amount, start_date) VALUES ($1, $2, $3) RETURNING id`,
+      [mfHoldingsId, monthlyAmount, startDate]
+    );
+    const ongoingSipId = rows[0].id;
+    await applyInstallment(client, ongoingSipId, mfHoldingsId, startDate, monthlyAmount);
+    await client.query("COMMIT");
+    return ongoingSipId;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    if ((err as { code?: string }).code === "23503") {
+      throw new Error(`No holding with id ${mfHoldingsId}`);
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function recordSipInstallment(ongoingSipId: number, paymentDate: string): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query<{ mf_holdings_id: number; monthly_amount: string }>(
+      `SELECT mf_holdings_id, monthly_amount FROM ongoing_sips WHERE id = $1`,
+      [ongoingSipId]
+    );
+    if (rows.length === 0) throw new Error(`No ongoing SIP with id ${ongoingSipId}`);
+    await applyInstallment(client, ongoingSipId, rows[0].mf_holdings_id, paymentDate, Number(rows[0].monthly_amount));
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}

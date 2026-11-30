@@ -27,6 +27,7 @@ import {
   backfillMfNavs,
   bulkUpsertMfUniverseFunds,
   calculateCustomPeriodReturn,
+  createOngoingSip,
   filterLumps,
   getAgentRun,
   getAgentRunStats,
@@ -44,6 +45,7 @@ import {
   listLlmModels,
   listMfHoldingsForProfile,
   listMfUniverse,
+  listOngoingSipsForProfile,
   listPendingActions,
   loadFlows,
   loadInvestmentBuckets,
@@ -52,6 +54,7 @@ import {
   loadSettings,
   loadSwpPlans,
   recomputeAllMfReturns,
+  recordSipInstallment,
   refreshMfDataSource,
   rejectPendingAction,
   removeBank,
@@ -1196,6 +1199,57 @@ apiRouter.post("/investor-profiles/:id/mf-holdings/bulk", async (req, res) => {
     res.json({ ok: true, count });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to upload holdings" });
+  }
+});
+
+// --- ongoing_sips: recurring SIP plans + their monthly ledger (migration 023) ---
+
+apiRouter.get("/investor-profiles/:id/ongoing-sips", async (req, res, next) => {
+  try {
+    res.json({ sips: await listOngoingSipsForProfile(Number(req.params.id)) });
+  } catch (e) {
+    next(e);
+  }
+});
+
+const createOngoingSipSchema = z.object({
+  mf_holdings_id: z.number().int().positive(),
+  monthly_amount: z.number().positive(),
+  start_date: z.string().trim().min(1),
+});
+
+// Creates the plan and immediately records its first installment (see
+// applyInstallment, data.ts) -- "set up a SIP" and "record a month" are
+// the same underlying operation, this just also inserts the plan row.
+apiRouter.post("/investor-profiles/:id/ongoing-sips", async (req, res) => {
+  const parsed = createOngoingSipSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    const id = await createOngoingSip(parsed.data.mf_holdings_id, parsed.data.monthly_amount, parsed.data.start_date);
+    res.json({ ok: true, id });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to create SIP" });
+  }
+});
+
+const recordInstallmentSchema = z.object({
+  payment_date: z.string().trim().min(1),
+});
+
+apiRouter.post("/ongoing-sips/:id/installments", async (req, res) => {
+  const parsed = recordInstallmentSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await recordSipInstallment(Number(req.params.id), parsed.data.payment_date);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to record installment" });
   }
 });
 
