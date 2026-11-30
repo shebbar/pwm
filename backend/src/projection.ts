@@ -180,3 +180,24 @@ export function corpusDepletionAge(points: YearPoint[]): number | null {
   }
   return null;
 }
+
+/** Simple-interest growth over a (possibly fractional) number of years --
+ *  no compounding, no inflation adjustment. Not for the retirement engine
+ *  itself; this is the MF screener's savings-account baseline (see
+ *  design_considerations.txt, E3): real savings accounts compute interest
+ *  daily but only credit it periodically (monthly/quarterly), which mutes
+ *  the compounding effect enough that simple interest is a reasonable
+ *  approximation there -- unlike buildProjection's real-compounding model,
+ *  which is the right one for actual investment buckets. Supports
+ *  fractional years (e.g. 0.5 for a 6-month horizon).
+ *
+ *  Returns the resulting amount, not the gain -- callers that want "how
+ *  much more than principal" subtract principalLakhs themselves, same as
+ *  buildProjection's callers compute their own deltas from endCorpusLakhs. */
+export function simpleInterestGrowthLakhs(
+  principalLakhs: number,
+  annualRatePct: number,
+  years: number
+): number {
+  return round4(principalLakhs * (1 + (annualRatePct / 100) * years));
+}

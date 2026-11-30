@@ -5,17 +5,47 @@ import { AgentRunError, runAgent, runCritic, type ToolCallLog } from "../agent.j
 import { safeTokenEqual } from "../auth.js";
 import { ACTIONS_AUTH_TOKEN } from "../config.js";
 import {
+  analyzeAssetComposition,
+  analyzeBenchmarkComparison,
+  analyzeCategoryBreakdown,
+  analyzeDirectVsRegular,
+  analyzeFundsReturn,
+  analyzePortfolioReturn,
+  simulateAllocationShift,
+} from "../portfolio-analysis.js";
+import {
   activateCriticLlmModel,
   activateLlmModel,
+  addBanks,
+  addFdDataSource,
+  addFdUniverseRate,
+  addInvestorProfile,
   addLlmModel,
+  addMfHolding,
+  addMfUniverseFund,
   approvePendingAction,
+  backfillMfNavs,
+  bulkUpsertMfUniverseFunds,
+  calculateCustomPeriodReturn,
+  createOngoingSip,
   filterLumps,
   getAgentRun,
   getAgentRunStats,
+  getFdDataSourceById,
+  getMfDataSource,
+  getMfUniverseFundById,
   linkPendingActionsToRun,
   listAgentRuns,
+  listBanks,
+  listBanksForProfile,
   listCritiquesForRun,
+  listFdDataSources,
+  listFdUniverse,
+  listInvestorProfiles,
   listLlmModels,
+  listMfHoldingsForProfile,
+  listMfUniverse,
+  listOngoingSipsForProfile,
   listPendingActions,
   loadFlows,
   loadInvestmentBuckets,
@@ -23,11 +53,47 @@ import {
   loadLumpSumOutgoes,
   loadSettings,
   loadSwpPlans,
+  recomputeAllMfReturns,
+  recordSipInstallment,
+  refreshMfDataSource,
   rejectPendingAction,
+  removeBank,
+  removeFdDataSource,
+  removeFdUniverseRate,
+  removeInvestorProfile,
   removeLlmModel,
+  removeMfHolding,
+  removeMfUniverseFund,
+  replaceMfHoldingsForProfile,
+  setBanksForProfile,
+  stageFdRateScrapeProposal,
+  updateBank,
+  updateFdDataSource,
+  updateFdUniverseRate,
+  updateMfDataSource,
+  updateMfHolding,
+  updateMfUniverseFund,
+  type BankType,
+  type MfCapSize,
+  type MfCategory,
+  type MfUniverseInput,
   type PendingActionStatus,
 } from "../data.js";
 import { pool } from "../db.js";
+import { extractFdRates } from "../fd-scraper/extract.js";
+import { fetchHistoricalNavs } from "../mf-scraper/backfill.js";
+import {
+  captureFdPageScreenshot,
+  FdPageFetchError,
+  fetchFdRatesTextViaBrowser,
+  fetchFdSourceContent,
+} from "../fd-scraper/fetch-page.js";
+import {
+  checkRatesGroundedInSource,
+  FdRateValidationError,
+  resolveSingleDayCarveouts,
+  validateExtractedFdRates,
+} from "../fd-scraper/validate.js";
 import { estimateCostUsd, listVendors } from "../llm/registry.js";
 import { buildProjection } from "../projection.js";
 
@@ -443,6 +509,817 @@ apiRouter.delete("/llm-models/:id", async (req, res) => {
     res.json({ ok: true });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to delete model" });
+  }
+});
+
+// --- MF screener (design_considerations.txt, git-ignored) -- F1 data sources ---
+
+const bankTypeSchema = z.enum(["large_bank", "small_bank", "nbfc"]);
+
+const addBanksSchema = z.object({
+  // Comma-separated single input in the UI, split into an array before
+  // this validates -- see F1.2's "accepts single name or comma separated
+  // names".
+  names: z.array(z.string().trim().min(1)).min(1),
+  type: bankTypeSchema,
+});
+
+const updateBankSchema = z.object({
+  name: z.string().trim().min(1),
+  type: bankTypeSchema,
+  flexible_fd_available: z.boolean().optional().default(false),
+});
+
+const fdDataSourceSchema = z.object({
+  name: z.string().trim().min(1).nullable().optional().default(null),
+  source_uri: z.string().trim().min(1),
+  alt_uri: z.string().trim().min(1).nullable().optional().default(null),
+  refresh_cadence_days: z.number().int().positive().optional().default(60),
+  // Text of the tab/button to click before the review screenshot -- see
+  // migration 019. Only affects the screenshot, not extraction.
+  maturity_tab_label: z.string().trim().min(1).nullable().optional().default(null),
+});
+
+const addFdDataSourceSchema = fdDataSourceSchema.extend({
+  bank_id: z.number().int().positive(),
+});
+
+const fdUniverseRateFields = {
+  tenure_start_days: z.number().int().positive(),
+  tenure_end_days: z.number().int().positive(),
+  rate_pct: z.number().finite(),
+};
+
+const rangeRefinement = (v: { tenure_start_days: number; tenure_end_days: number }) =>
+  v.tenure_end_days >= v.tenure_start_days;
+const rangeRefinementOptions = {
+  message: "tenure_end_days must be >= tenure_start_days",
+  path: ["tenure_end_days"],
+};
+
+const fdUniverseRateSchema = z.object(fdUniverseRateFields).refine(rangeRefinement, rangeRefinementOptions);
+
+const addFdUniverseRateSchema = z
+  .object({ bank_id: z.number().int().positive(), ...fdUniverseRateFields })
+  .refine(rangeRefinement, rangeRefinementOptions);
+
+const mfDataSourceSchema = z.object({
+  name: z.string().trim().min(1).nullable().optional().default(null),
+  source_uri: z.string().trim().min(1),
+  alt_uri: z.string().trim().min(1).nullable().optional().default(null),
+  refresh_cadence_days: z.number().int().positive().optional().default(1),
+});
+
+apiRouter.get("/banks", async (_req, res, next) => {
+  try {
+    res.json({ banks: await listBanks() });
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.post("/banks", async (req, res, next) => {
+  const parsed = addBanksSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await addBanks(parsed.data.names, parsed.data.type);
+    res.json({ ok: true });
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.put("/banks/:id", async (req, res) => {
+  const parsed = updateBankSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await updateBank(
+      Number(req.params.id),
+      parsed.data.name,
+      parsed.data.type as BankType,
+      parsed.data.flexible_fd_available
+    );
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update bank" });
+  }
+});
+
+apiRouter.delete("/banks/:id", async (req, res) => {
+  try {
+    await removeBank(Number(req.params.id));
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to delete bank" });
+  }
+});
+
+apiRouter.get("/fd-data-sources", async (_req, res, next) => {
+  try {
+    res.json({ sources: await listFdDataSources() });
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.post("/fd-data-sources", async (req, res) => {
+  const parsed = addFdDataSourceSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await addFdDataSource(
+      parsed.data.bank_id,
+      parsed.data.name,
+      parsed.data.source_uri,
+      parsed.data.alt_uri,
+      parsed.data.refresh_cadence_days,
+      parsed.data.maturity_tab_label
+    );
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to add FD data source" });
+  }
+});
+
+apiRouter.put("/fd-data-sources/:id", async (req, res) => {
+  const parsed = fdDataSourceSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await updateFdDataSource(
+      Number(req.params.id),
+      parsed.data.name,
+      parsed.data.source_uri,
+      parsed.data.alt_uri,
+      parsed.data.refresh_cadence_days,
+      parsed.data.maturity_tab_label
+    );
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update FD data source" });
+  }
+});
+
+apiRouter.delete("/fd-data-sources/:id", async (req, res) => {
+  try {
+    await removeFdDataSource(Number(req.params.id));
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to delete FD data source" });
+  }
+});
+
+// Runs the real scrape pipeline: fetch the bank's page (+ screenshot) ->
+// LLM structured extraction -> pre-DB validation -> stage as a pending
+// action. Nothing is written to fd_universe here, and last_refreshed_date
+// is NOT touched -- that only happens on approval (see
+// stageFdRateScrapeProposal/applyFdRateScrape in data.ts), so a rejected
+// or failed scrape never looks like a successful refresh.
+apiRouter.post("/fd-data-sources/:id/refresh", async (req, res) => {
+  const id = Number(req.params.id);
+  try {
+    const source = await getFdDataSourceById(id);
+    if (!source) {
+      res.status(404).json({ error: `No FD data source with id ${id}` });
+      return;
+    }
+
+    // Plain fetch first (no browser, skips the WAF path entirely) -- it's
+    // sufficient for most banks tested so far (HDFC/SBI/HSBC/Bajaj), and
+    // handles PDF sources (e.g. Utkarsh) too. Falls back to a real browser
+    // render (with fingerprint masking, same as the screenshot step) if
+    // the plain fetch is blocked outright (e.g. Mahindra's 403), yielded
+    // no usable rate table, or yielded a rate table that passed every
+    // plausibility/overlap check but was fabricated -- confirmed for real
+    // on Suryoday, whose fetched text had none of the 17 rates Claude
+    // confidently returned for it (likely pattern-matching on general FD
+    // knowledge rather than reading the given text; see
+    // checkRatesGroundedInSource in validate.ts). Not attempted for a PDF
+    // source, since a browser render has no equivalent for "the PDF
+    // itself was unreachable," and grounding can't run on PDF bytes.
+    let rates;
+    let fetchedPdf = false;
+    let pdfBytes: Buffer | null = null;
+    try {
+      const content = await fetchFdSourceContent(source.source_uri);
+      fetchedPdf = content.kind === "pdf";
+      if (content.kind === "pdf") {
+        pdfBytes = content.data;
+      }
+      rates = resolveSingleDayCarveouts(await extractFdRates(content));
+      validateExtractedFdRates(rates);
+      // Mechanical anti-fabrication check (see validate.ts) -- not
+      // applicable to PDF content, which isn't plain text to search.
+      if (content.kind === "text") {
+        checkRatesGroundedInSource(rates, content.text);
+      }
+    } catch (err) {
+      const fallbackEligible = (err instanceof FdPageFetchError || err instanceof FdRateValidationError) && !fetchedPdf;
+      if (!fallbackEligible) {
+        throw err;
+      }
+      const renderedText = await fetchFdRatesTextViaBrowser(source.source_uri, source.maturity_tab_label);
+      rates = resolveSingleDayCarveouts(await extractFdRates({ kind: "text", text: renderedText }));
+      validateExtractedFdRates(rates);
+      checkRatesGroundedInSource(rates, renderedText);
+    }
+
+    // The review artifact is normally a Playwright screenshot -- but
+    // Chromium treats direct navigation to a PDF URL as a download, not a
+    // page to render (confirmed on Utkarsh: page.goto throws "Download is
+    // starting"), so screenshotting doesn't apply to a PDF source anyway.
+    // For those, reuse the PDF bytes already fetched for extraction as the
+    // review artifact instead -- the reviewer sees the literal document
+    // Claude read, which is strictly better than a screenshot of it would
+    // have been.
+    const screenshotDataUri = pdfBytes
+      ? `data:application/pdf;base64,${pdfBytes.toString("base64")}`
+      : await captureFdPageScreenshot(source.source_uri, source.maturity_tab_label);
+    const pendingActionId = await stageFdRateScrapeProposal(id, rates, screenshotDataUri);
+    res.json({ pending_action_id: pendingActionId, status: "pending", rate_count: rates.length });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to refresh FD data source" });
+  }
+});
+
+apiRouter.get("/fd-universe", async (_req, res, next) => {
+  try {
+    res.json({ rates: await listFdUniverse() });
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.post("/fd-universe", async (req, res) => {
+  const parsed = addFdUniverseRateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await addFdUniverseRate(
+      parsed.data.bank_id,
+      parsed.data.tenure_start_days,
+      parsed.data.tenure_end_days,
+      parsed.data.rate_pct
+    );
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to add FD rate" });
+  }
+});
+
+apiRouter.put("/fd-universe/:id", async (req, res) => {
+  const parsed = fdUniverseRateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await updateFdUniverseRate(
+      Number(req.params.id),
+      parsed.data.tenure_start_days,
+      parsed.data.tenure_end_days,
+      parsed.data.rate_pct
+    );
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update FD rate" });
+  }
+});
+
+apiRouter.delete("/fd-universe/:id", async (req, res) => {
+  try {
+    await removeFdUniverseRate(Number(req.params.id));
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to delete FD rate" });
+  }
+});
+
+apiRouter.get("/data-sources/mf", async (_req, res, next) => {
+  try {
+    res.json(await getMfDataSource());
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.put("/data-sources/mf", async (req, res) => {
+  const parsed = mfDataSourceSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await updateMfDataSource(
+      parsed.data.name,
+      parsed.data.source_uri,
+      parsed.data.alt_uri,
+      parsed.data.refresh_cadence_days
+    );
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update MF source" });
+  }
+});
+
+apiRouter.post("/data-sources/mf/refresh", async (_req, res) => {
+  try {
+    const { matched, inserted } = await refreshMfDataSource();
+    res.json({ ...(await getMfDataSource()), funds_matched: matched, funds_updated: inserted });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to refresh MF data source" });
+  }
+});
+
+// --- MF screener -- F5.1 investor profiles ---
+
+const addInvestorProfileSchema = z.object({
+  name: z.string().trim().min(1),
+  gender: z.enum(["male", "female"]),
+});
+
+const setProfileBanksSchema = z.object({
+  preferred_bank_id: z.number().int().positive().nullable(),
+  additional_bank_ids: z.array(z.number().int().positive()),
+});
+
+apiRouter.get("/investor-profiles", async (_req, res, next) => {
+  try {
+    res.json({ profiles: await listInvestorProfiles() });
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.post("/investor-profiles", async (req, res) => {
+  const parsed = addInvestorProfileSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await addInvestorProfile(parsed.data.name, parsed.data.gender);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to add profile" });
+  }
+});
+
+apiRouter.delete("/investor-profiles/:id", async (req, res) => {
+  try {
+    await removeInvestorProfile(Number(req.params.id));
+    res.json({ ok: true });
+  } catch (e) {
+    res
+      .status(400)
+      .json({ error: e instanceof Error ? e.message : "Failed to delete investor profile" });
+  }
+});
+
+apiRouter.get("/investor-profiles/:id/banks", async (req, res, next) => {
+  try {
+    res.json({ banks: await listBanksForProfile(Number(req.params.id)) });
+  } catch (e) {
+    next(e);
+  }
+});
+
+// Replaces the whole bank list for this profile in one call -- see
+// setBanksForProfile (data.ts) for why this is "set everything" rather
+// than incremental add/remove.
+apiRouter.put("/investor-profiles/:id/banks", async (req, res) => {
+  const parsed = setProfileBanksSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await setBanksForProfile(
+      Number(req.params.id),
+      parsed.data.preferred_bank_id,
+      parsed.data.additional_bank_ids
+    );
+    res.json({ ok: true });
+  } catch (e) {
+    res
+      .status(400)
+      .json({ error: e instanceof Error ? e.message : "Failed to update profile banks" });
+  }
+});
+
+// --- mf_universe: curated fund catalog (migration 021) ---
+
+const mfCategorySchema = z.enum(["equity", "fixed_income", "hybrid"]);
+const mfCapSizeSchema = z.enum(["large", "mid", "small", "diversified"]);
+
+const mfUniverseFields = {
+  scheme_code: z.string().trim().min(1),
+  isin: z.string().trim().min(1).nullable().optional().default(null),
+  name: z.string().trim().min(1),
+  amc_name: z.string().trim().min(1),
+  category: mfCategorySchema,
+  sub_category: z.string().trim().min(1),
+  cap_size: mfCapSizeSchema.nullable().optional().default(null),
+  // Generous sanity bound, not a tight real-world range -- catches an
+  // obvious misread (e.g. "45" typed instead of "0.45") without rejecting
+  // a genuinely unusual but real expense ratio.
+  expense_ratio_pct: z.number().positive().max(5).nullable().optional().default(null),
+};
+
+const mfUniverseSchema = z.object(mfUniverseFields);
+const addMfUniverseSchema = mfUniverseSchema
+  .extend({
+    is_benchmark: z.boolean().optional().default(false),
+  })
+  // An equity benchmark is looked up by (category, cap_size) together --
+  // one benchmark fund per cap_size bucket (Nifty 50/Midcap 150/Smallcap
+  // 250/Nifty 500), not just "the" equity benchmark. A null cap_size here
+  // would leave that lookup with no way to know which bucket this fund
+  // covers, so reject the combination up front rather than let it become
+  // a silent gap discovered later.
+  .refine((data) => !(data.is_benchmark && data.category === "equity" && data.cap_size === null), {
+    message:
+      "An equity benchmark fund needs a cap_size (large/mid/small/diversified) -- the comparison logic looks up a benchmark by category and cap_size together.",
+    path: ["cap_size"],
+  });
+
+const bulkMfUniverseSchema = z
+  .array(z.object(mfUniverseFields))
+  .min(1, "CSV must have at least one data row")
+  .refine(
+    (rows) => new Set(rows.map((r) => r.scheme_code)).size === rows.length,
+    { message: "Duplicate scheme_code within the uploaded file" }
+  );
+
+function toMfUniverseInput(data: z.infer<typeof mfUniverseSchema>): MfUniverseInput {
+  return {
+    scheme_code: data.scheme_code,
+    isin: data.isin,
+    name: data.name,
+    amc_name: data.amc_name,
+    category: data.category as MfCategory,
+    sub_category: data.sub_category,
+    cap_size: data.cap_size as MfCapSize | null,
+    expense_ratio_pct: data.expense_ratio_pct,
+  };
+}
+
+apiRouter.get("/mf-universe", async (_req, res, next) => {
+  try {
+    res.json({ funds: await listMfUniverse() });
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.post("/mf-universe", async (req, res) => {
+  const parsed = addMfUniverseSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await addMfUniverseFund(toMfUniverseInput(parsed.data), parsed.data.is_benchmark);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to add fund" });
+  }
+});
+
+apiRouter.put("/mf-universe/:id", async (req, res) => {
+  const parsed = addMfUniverseSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await updateMfUniverseFund(Number(req.params.id), toMfUniverseInput(parsed.data), parsed.data.is_benchmark);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update fund" });
+  }
+});
+
+apiRouter.delete("/mf-universe/:id", async (req, res) => {
+  try {
+    await removeMfUniverseFund(Number(req.params.id));
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to delete fund" });
+  }
+});
+
+// Bulk CSV-upload path -- the frontend parses the CSV into JSON (a
+// controlled, simple template, not arbitrary user input) and posts the
+// parsed rows here; validation (required fields, enum values, duplicate
+// scheme_code within the file) happens before any DB write, same
+// "validate the whole batch before touching anything" shape as the FD
+// scraper's pre-stage checks.
+apiRouter.post("/mf-universe/bulk", async (req, res) => {
+  const parsed = bulkMfUniverseSchema.safeParse(req.body?.rows);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    const count = await bulkUpsertMfUniverseFunds(parsed.data.map(toMfUniverseInput));
+    res.json({ ok: true, count });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to upload funds" });
+  }
+});
+
+// DB-only, no external fetch -- safe to run across every fund in one
+// request, unlike the per-fund backfill below. See recomputeAllMfReturns
+// in data.ts for why.
+apiRouter.post("/mf-universe/recompute-returns", async (_req, res) => {
+  try {
+    const count = await recomputeAllMfReturns();
+    res.json({ ok: true, count });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to recompute returns" });
+  }
+});
+
+const customReturnQuerySchema = z.object({
+  months: z.coerce.number().int().min(1).max(60),
+});
+
+// Arbitrary N-month lookback, not one of the 5 fixed return columns --
+// see calculateCustomPeriodReturn (data.ts) for the lookback-days
+// formula and gap tolerance it shares with those columns.
+apiRouter.get("/mf-universe/:id/custom-return", async (req, res) => {
+  const id = Number(req.params.id);
+  const parsed = customReturnQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    const fund = await getMfUniverseFundById(id);
+    if (!fund) {
+      res.status(404).json({ error: `No fund with id ${id}` });
+      return;
+    }
+    const returnPct = await calculateCustomPeriodReturn(fund.scheme_code, parsed.data.months);
+    res.json({ scheme_code: fund.scheme_code, months: parsed.data.months, return_pct: returnPct });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to calculate return" });
+  }
+});
+
+// One-time historical bootstrap, not a recurring job -- fetch ->
+// validate -> write directly, no pending_actions review. Unlike the FD
+// scraper, there's no LLM extracting from unstructured content here
+// (mfapi.in is a structured JSON API), so the human-approval risk
+// category that review exists for doesn't apply -- see
+// design_considerations.md's F3/F5.2 reasoning.
+apiRouter.post("/mf-universe/:id/backfill", async (req, res) => {
+  const id = Number(req.params.id);
+  try {
+    const fund = await getMfUniverseFundById(id);
+    if (!fund) {
+      res.status(404).json({ error: `No fund with id ${id}` });
+      return;
+    }
+    const navs = await fetchHistoricalNavs(fund.scheme_code);
+    const inserted = await backfillMfNavs(id, navs);
+    res.json({ ok: true, fetched: navs.length, inserted });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to backfill fund" });
+  }
+});
+
+// --- mf_holdings: what an investor profile actually holds (migration 021) ---
+
+// current_value is deliberately not a field here -- it's derived from
+// units * latest NAV (recomputeHoldingsCurrentValue, data.ts), never
+// accepted as input from either the manual form or the CSV path below.
+const mfHoldingFields = {
+  mf_universe_id: z.number().int().positive(),
+  is_direct: z.boolean(),
+  units: z.number().positive().nullable().optional().default(null),
+  invested_value: z.number().positive().nullable().optional().default(null),
+  xirr_pct: z.number().nullable().optional().default(null),
+  first_transaction_date: z.string().trim().min(1).nullable().optional().default(null),
+  underperforming: z.boolean().optional().default(false),
+};
+const mfHoldingSchema = z.object(mfHoldingFields);
+
+// scheme_name resolution (against mf_universe.name) happens in data.ts,
+// not here -- it needs a DB lookup, and the catalog can change between
+// page load and upload. units is required here even though the column
+// itself is nullable: a holdings row with no units isn't a real holding.
+const mfHoldingCsvRowSchema = z.object({
+  scheme_name: z.string().trim().min(1),
+  is_direct: z.boolean(),
+  units: z.number().positive(),
+  invested_value: z.number().positive().nullable().optional().default(null),
+  first_transaction_date: z.string().trim().min(1).nullable().optional().default(null),
+  underperforming: z.boolean().optional().default(false),
+});
+const bulkMfHoldingsSchema = z
+  .array(mfHoldingCsvRowSchema)
+  .min(1, "CSV must have at least one data row")
+  .refine(
+    (rows) =>
+      new Set(rows.map((r) => `${r.scheme_name.trim().toLowerCase()}|${r.is_direct}`)).size ===
+      rows.length,
+    { message: "Duplicate scheme_name + is_direct combination within the uploaded file" }
+  );
+
+apiRouter.get("/investor-profiles/:id/mf-holdings", async (req, res, next) => {
+  try {
+    res.json({ holdings: await listMfHoldingsForProfile(Number(req.params.id)) });
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.post("/investor-profiles/:id/mf-holdings", async (req, res) => {
+  const parsed = mfHoldingSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await addMfHolding(Number(req.params.id), parsed.data);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to add holding" });
+  }
+});
+
+apiRouter.put("/mf-holdings/:id", async (req, res) => {
+  const parsed = mfHoldingSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await updateMfHolding(Number(req.params.id), parsed.data);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to update holding" });
+  }
+});
+
+apiRouter.delete("/mf-holdings/:id", async (req, res) => {
+  try {
+    await removeMfHolding(Number(req.params.id));
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to delete holding" });
+  }
+});
+
+// Whole-profile replace-all, same shape as PUT /investor-profiles/:id/banks
+// -- see replaceMfHoldingsForProfile (data.ts) for the name-matching and
+// Rupees-to-Lakhs conversion this does before replacing anything.
+apiRouter.post("/investor-profiles/:id/mf-holdings/bulk", async (req, res) => {
+  const parsed = bulkMfHoldingsSchema.safeParse(req.body?.rows);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    const count = await replaceMfHoldingsForProfile(Number(req.params.id), parsed.data);
+    res.json({ ok: true, count });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to upload holdings" });
+  }
+});
+
+// --- ongoing_sips: recurring SIP plans + their monthly ledger (migration 023) ---
+
+apiRouter.get("/investor-profiles/:id/ongoing-sips", async (req, res, next) => {
+  try {
+    res.json({ sips: await listOngoingSipsForProfile(Number(req.params.id)) });
+  } catch (e) {
+    next(e);
+  }
+});
+
+const createOngoingSipSchema = z.object({
+  mf_holdings_id: z.number().int().positive(),
+  monthly_amount: z.number().positive(),
+  start_date: z.string().trim().min(1),
+});
+
+// Creates the plan and immediately records its first installment (see
+// applyInstallment, data.ts) -- "set up a SIP" and "record a month" are
+// the same underlying operation, this just also inserts the plan row.
+apiRouter.post("/investor-profiles/:id/ongoing-sips", async (req, res) => {
+  const parsed = createOngoingSipSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    const id = await createOngoingSip(parsed.data.mf_holdings_id, parsed.data.monthly_amount, parsed.data.start_date);
+    res.json({ ok: true, id });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to create SIP" });
+  }
+});
+
+const recordInstallmentSchema = z.object({
+  payment_date: z.string().trim().min(1),
+});
+
+apiRouter.post("/ongoing-sips/:id/installments", async (req, res) => {
+  const parsed = recordInstallmentSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await recordSipInstallment(Number(req.params.id), parsed.data.payment_date);
+    res.json({ ok: true });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to record installment" });
+  }
+});
+
+// --- Portfolio analysis (F5.2/F3) -- deterministic functions only, no
+// LLM involved here. See portfolio-analysis.ts for scope notes (equity-
+// only benchmark comparison, hybrid excluded from the FI/equity split
+// and simulation). ---
+
+apiRouter.get("/investor-profiles/:id/analysis/category-breakdown", async (req, res, next) => {
+  try {
+    res.json(await analyzeCategoryBreakdown(Number(req.params.id)));
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.get("/investor-profiles/:id/analysis/direct-vs-regular", async (req, res, next) => {
+  try {
+    res.json(await analyzeDirectVsRegular(Number(req.params.id)));
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.get("/investor-profiles/:id/analysis/portfolio-return", async (req, res, next) => {
+  try {
+    res.json(await analyzePortfolioReturn(Number(req.params.id)));
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.get("/investor-profiles/:id/analysis/funds-return", async (req, res, next) => {
+  try {
+    res.json({ funds: await analyzeFundsReturn(Number(req.params.id)) });
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.get("/investor-profiles/:id/analysis/benchmark-comparison", async (req, res, next) => {
+  try {
+    res.json(await analyzeBenchmarkComparison(Number(req.params.id)));
+  } catch (e) {
+    next(e);
+  }
+});
+
+apiRouter.get("/investor-profiles/:id/analysis/composition", async (req, res, next) => {
+  try {
+    res.json(await analyzeAssetComposition(Number(req.params.id)));
+  } catch (e) {
+    next(e);
+  }
+});
+
+const simulateAllocationQuerySchema = z.object({
+  fixed_income_pct: z.coerce.number().min(0).max(100),
+});
+
+apiRouter.get("/investor-profiles/:id/analysis/simulate-allocation", async (req, res) => {
+  const parsed = simulateAllocationQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    res.json(await simulateAllocationShift(Number(req.params.id), parsed.data.fixed_income_pct));
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to run simulation" });
   }
 });
 

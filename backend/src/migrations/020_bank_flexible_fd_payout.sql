@@ -1,0 +1,12 @@
+-- MF screener feature (design_considerations.md, git-ignored, not in repo).
+-- Whether this bank offers a flexible (monthly/quarterly) FD payout
+-- scheme at all, not just maturity/cumulative -- independent of which
+-- payout the scraper actually extracts (v1 scopes extraction to
+-- maturity-only regardless). Used to decide whether the agent should even
+-- surface the "flexible payout, lower rate" trade-off question to the
+-- user for this bank, and to mark it in the comparison display. Defaults
+-- false (most banks in the curated list weren't checked for this when
+-- added) rather than true, since an unverified "yes" would be a worse
+-- failure mode than an unverified "no" -- surfacing an option that isn't
+-- real is more actively misleading than omitting one that is.
+ALTER TABLE banks ADD COLUMN IF NOT EXISTS flexible_fd_available BOOLEAN NOT NULL DEFAULT false;

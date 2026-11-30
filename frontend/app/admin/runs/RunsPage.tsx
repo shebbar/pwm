@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect, useState } from "react";
+import { CollapsibleSection } from "@/components/CollapsibleSection";
 import {
   fetchAgentRunStats,
   fetchAgentRuns,
@@ -165,84 +166,89 @@ export function RunsPage() {
         </p>
       )}
 
-      <div className="overflow-x-auto rounded-lg border border-zinc-200 dark:border-zinc-800">
-        <table className="min-w-full divide-y divide-zinc-200 text-sm dark:divide-zinc-800">
-          <thead className="bg-zinc-50 dark:bg-zinc-900">
-            <tr>
-              <th className="px-3 py-2 text-left font-medium text-zinc-500 dark:text-zinc-400">When</th>
-              <th className="px-3 py-2 text-left font-medium text-zinc-500 dark:text-zinc-400">Model</th>
-              <th className="px-3 py-2 text-left font-medium text-zinc-500 dark:text-zinc-400">Message</th>
-              <th className="px-3 py-2 text-left font-medium text-zinc-500 dark:text-zinc-400">Status</th>
-              <th className="px-3 py-2 text-left font-medium text-zinc-500 dark:text-zinc-400">Stop reason</th>
-              <th className="px-3 py-2 text-left font-medium text-zinc-500 dark:text-zinc-400">Latency</th>
-              <th className="px-3 py-2 text-left font-medium text-zinc-500 dark:text-zinc-400">Cost</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-zinc-100 bg-white dark:divide-zinc-900 dark:bg-zinc-950">
-            {!loading && runs.length === 0 && (
+      <CollapsibleSection
+        title="Runs"
+        description="Filters above still apply when this is collapsed."
+      >
+        <div className="overflow-x-auto rounded-lg border border-zinc-200 dark:border-zinc-800">
+          <table className="min-w-full divide-y divide-zinc-200 text-sm dark:divide-zinc-800">
+            <thead className="bg-zinc-50 dark:bg-zinc-900">
               <tr>
-                <td colSpan={7} className="px-3 py-6 text-center text-zinc-400 dark:text-zinc-500">
-                  No runs match these filters.
-                </td>
+                <th className="px-3 py-2 text-left font-medium text-zinc-500 dark:text-zinc-400">When</th>
+                <th className="px-3 py-2 text-left font-medium text-zinc-500 dark:text-zinc-400">Model</th>
+                <th className="px-3 py-2 text-left font-medium text-zinc-500 dark:text-zinc-400">Message</th>
+                <th className="px-3 py-2 text-left font-medium text-zinc-500 dark:text-zinc-400">Status</th>
+                <th className="px-3 py-2 text-left font-medium text-zinc-500 dark:text-zinc-400">Stop reason</th>
+                <th className="px-3 py-2 text-left font-medium text-zinc-500 dark:text-zinc-400">Latency</th>
+                <th className="px-3 py-2 text-left font-medium text-zinc-500 dark:text-zinc-400">Cost</th>
               </tr>
-            )}
-            {runs.map((r) => (
-              <tr key={r.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-900">
-                <td className="px-3 py-2 text-zinc-500 dark:text-zinc-400">
-                  {new Date(r.created_at).toLocaleString()}
-                </td>
-                <td className="px-3 py-2 text-zinc-700 dark:text-zinc-300">{r.model}</td>
-                <td className="max-w-xs truncate px-3 py-2 text-zinc-700 dark:text-zinc-300">
-                  <Link href={`/admin/runs/${r.id}`} className="underline hover:text-zinc-900 dark:hover:text-zinc-100">
-                    {r.user_message}
-                  </Link>
-                </td>
-                <td className="px-3 py-2">
-                  <span
-                    className={
-                      r.status === "error"
-                        ? "text-red-600 dark:text-red-400"
-                        : "text-emerald-600 dark:text-emerald-400"
-                    }
-                  >
-                    {r.status}
-                  </span>
-                </td>
-                <td className="px-3 py-2 text-zinc-700 dark:text-zinc-300">{r.stop_reason ?? "—"}</td>
-                <td className="px-3 py-2 text-zinc-700 dark:text-zinc-300">{fmtMs(r.total_latency_ms)}</td>
-                <td className="px-3 py-2 text-zinc-700 dark:text-zinc-300">{fmtCost(r.cost_usd)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
-
-      <div className="flex items-center justify-between text-sm text-zinc-600 dark:text-zinc-400">
-        <span>
-          {total} run{total === 1 ? "" : "s"} total
-        </span>
-        <div className="flex gap-2">
-          <button
-            type="button"
-            disabled={page <= 1}
-            onClick={() => setPage((p) => p - 1)}
-            className="rounded-md border border-zinc-300 px-3 py-1 text-xs font-medium disabled:opacity-50 dark:border-zinc-600"
-          >
-            Previous
-          </button>
-          <span className="px-2 py-1 text-xs">
-            Page {page} / {totalPages}
-          </span>
-          <button
-            type="button"
-            disabled={page >= totalPages}
-            onClick={() => setPage((p) => p + 1)}
-            className="rounded-md border border-zinc-300 px-3 py-1 text-xs font-medium disabled:opacity-50 dark:border-zinc-600"
-          >
-            Next
-          </button>
+            </thead>
+            <tbody className="divide-y divide-zinc-100 bg-white dark:divide-zinc-900 dark:bg-zinc-950">
+              {!loading && runs.length === 0 && (
+                <tr>
+                  <td colSpan={7} className="px-3 py-6 text-center text-zinc-400 dark:text-zinc-500">
+                    No runs match these filters.
+                  </td>
+                </tr>
+              )}
+              {runs.map((r) => (
+                <tr key={r.id} className="hover:bg-zinc-50 dark:hover:bg-zinc-900">
+                  <td className="px-3 py-2 text-zinc-500 dark:text-zinc-400">
+                    {new Date(r.created_at).toLocaleString()}
+                  </td>
+                  <td className="px-3 py-2 text-zinc-700 dark:text-zinc-300">{r.model}</td>
+                  <td className="max-w-xs truncate px-3 py-2 text-zinc-700 dark:text-zinc-300">
+                    <Link href={`/admin/runs/${r.id}`} className="underline hover:text-zinc-900 dark:hover:text-zinc-100">
+                      {r.user_message}
+                    </Link>
+                  </td>
+                  <td className="px-3 py-2">
+                    <span
+                      className={
+                        r.status === "error"
+                          ? "text-red-600 dark:text-red-400"
+                          : "text-emerald-600 dark:text-emerald-400"
+                      }
+                    >
+                      {r.status}
+                    </span>
+                  </td>
+                  <td className="px-3 py-2 text-zinc-700 dark:text-zinc-300">{r.stop_reason ?? "—"}</td>
+                  <td className="px-3 py-2 text-zinc-700 dark:text-zinc-300">{fmtMs(r.total_latency_ms)}</td>
+                  <td className="px-3 py-2 text-zinc-700 dark:text-zinc-300">{fmtCost(r.cost_usd)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
-      </div>
+
+        <div className="mt-3 flex items-center justify-between text-sm text-zinc-600 dark:text-zinc-400">
+          <span>
+            {total} run{total === 1 ? "" : "s"} total
+          </span>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              disabled={page <= 1}
+              onClick={() => setPage((p) => p - 1)}
+              className="rounded-md border border-zinc-300 px-3 py-1 text-xs font-medium disabled:opacity-50 dark:border-zinc-600"
+            >
+              Previous
+            </button>
+            <span className="px-2 py-1 text-xs">
+              Page {page} / {totalPages}
+            </span>
+            <button
+              type="button"
+              disabled={page >= totalPages}
+              onClick={() => setPage((p) => p + 1)}
+              className="rounded-md border border-zinc-300 px-3 py-1 text-xs font-medium disabled:opacity-50 dark:border-zinc-600"
+            >
+              Next
+            </button>
+          </div>
+        </div>
+      </CollapsibleSection>
     </div>
   );
 }

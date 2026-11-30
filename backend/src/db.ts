@@ -78,6 +78,16 @@ const MIGRATION_FILES = [
   "012_agent_runs_observability.sql",
   "013_agent_run_critiques.sql",
   "014_critic_llm_model.sql",
+  "015_mf_screener_data_sources.sql",
+  "016_bank_type_categories.sql",
+  "017_fd_universe_and_sources.sql",
+  "018_investor_gender_and_womens_fd_rate.sql",
+  "019_fd_data_source_tab_label.sql",
+  "020_bank_flexible_fd_payout.sql",
+  "021_mf_universe_navs_holdings.sql",
+  "022_mf_navs_cascade_delete.sql",
+  "023_ongoing_sips.sql",
+  "024_mf_benchmark_weights.sql",
 ];
 
 export async function runMigrations(): Promise<void> {

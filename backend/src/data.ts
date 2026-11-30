@@ -1,5 +1,6 @@
 import { pool } from "./db.js";
 import { PENDING_ACTION_TTL_MINUTES } from "./config.js";
+import { fetchAmfiNavAll, parseAmfiNavAll } from "./mf-scraper/amfi-nav-refresh.js";
 import type {
   FlowRow,
   InvestmentBucketRow,
@@ -260,8 +261,13 @@ export async function insertPendingAction(input: {
   proposedInput: unknown;
   beforeSummary: unknown;
   afterSummary: unknown;
+  /** Overrides the default 30-minute TTL -- the default assumes a chat
+   *  session where approve/reject happens in the same sitting, which
+   *  doesn't fit every proposal kind (e.g. an FD-scrape proposal she may
+   *  want to sit with and compare against the live page before deciding). */
+  ttlMinutes?: number;
 }): Promise<number> {
-  const expiresAt = new Date(Date.now() + PENDING_ACTION_TTL_MINUTES * 60_000);
+  const expiresAt = new Date(Date.now() + (input.ttlMinutes ?? PENDING_ACTION_TTL_MINUTES) * 60_000);
   const { rows } = await pool.query<{ id: number }>(
     `INSERT INTO pending_actions (tool_name, proposed_input, before_summary, after_summary, expires_at)
      VALUES ($1, $2, $3, $4, $5) RETURNING id`,
@@ -323,6 +329,7 @@ const APPLY_BY_TOOL_NAME: Record<
 > = {
   propose_update_assumption: (input, db) => updateAssumption(input, db),
   propose_add_expense: (input, db) => addExpense(input, db),
+  propose_fd_rate_scrape: (input, db) => applyFdRateScrape(input, db),
 };
 
 /** Shared by approve/reject: locks the row, lazily expires it if its TTL
@@ -368,8 +375,17 @@ export async function approvePendingAction(
     }
     await apply(locked.row.proposed_input, client);
 
+    // Strips screenshot_data_uri (and any PDF-as-review-artifact data URI,
+    // same key) from after_summary once a decision is made -- it's only
+    // needed during the review window, and these are large (a full-page
+    // PNG or an entire PDF as base64), unlike the rest of this row's data.
+    // A no-op JSONB key removal for every other pending-action kind, which
+    // never had this key in the first place. The rates themselves (or
+    // whatever else is in after_summary) are kept for audit history.
     const { rows } = await client.query<PendingActionRow>(
-      `UPDATE pending_actions SET status = 'approved', decided_at = NOW(), decided_by = $2
+      `UPDATE pending_actions
+       SET status = 'approved', decided_at = NOW(), decided_by = $2,
+           after_summary = after_summary - 'screenshot_data_uri'
        WHERE id = $1 RETURNING *`,
       [id, decidedBy]
     );
@@ -397,8 +413,12 @@ export async function rejectPendingAction(
       return locked.shortCircuit;
     }
 
+    // Same screenshot_data_uri cleanup as approvePendingAction -- see the
+    // comment there.
     const { rows } = await client.query<PendingActionRow>(
-      `UPDATE pending_actions SET status = 'rejected', decided_at = NOW(), decided_by = $2, reason = $3
+      `UPDATE pending_actions
+       SET status = 'rejected', decided_at = NOW(), decided_by = $2, reason = $3,
+           after_summary = after_summary - 'screenshot_data_uri'
        WHERE id = $1 RETURNING *`,
       [id, decidedBy, reason ?? null]
     );
@@ -560,4 +580,1279 @@ export async function getAgentRunStats(): Promise<AgentRunStats> {
     p95LatencyMs: p95.rows[0]?.p95 != null ? Number(p95.rows[0].p95) : null,
     topTools: topTools.rows.map((r) => ({ name: r.name, count: Number(r.count) })),
   };
+}
+
+// --- MF screener (design_considerations.txt, git-ignored) -- F1 data sources ---
+
+export type BankType = "large_bank" | "small_bank" | "nbfc";
+
+export type BankRow = {
+  id: number;
+  name: string;
+  type: BankType;
+  flexible_fd_available: boolean;
+  created_at: string;
+};
+
+export async function listBanks(): Promise<BankRow[]> {
+  const { rows } = await pool.query<BankRow>(
+    `SELECT id, name, type, flexible_fd_available, created_at FROM banks ORDER BY name`
+  );
+  return rows;
+}
+
+/** Accepts multiple names at once (the admin UI's comma-separated input),
+ *  all given the same type -- splitting into one insert per name on the
+ *  caller's side kept this simpler than a bulk-insert statement.
+ *  flexible_fd_available defaults false (the column's own DB default) for
+ *  a bulk add -- toggled per-bank afterward via updateBank, since a batch
+ *  of differently-named banks added in one go can't sensibly share a
+ *  single flexible-payout answer. */
+export async function addBanks(names: string[], type: BankType): Promise<void> {
+  for (const name of names) {
+    await pool.query(`INSERT INTO banks (name, type) VALUES ($1, $2)`, [name, type]);
+  }
+}
+
+export async function updateBank(
+  id: number,
+  name: string,
+  type: BankType,
+  flexibleFdAvailable: boolean
+): Promise<void> {
+  const { rowCount } = await pool.query(
+    `UPDATE banks SET name = $1, type = $2, flexible_fd_available = $3 WHERE id = $4`,
+    [name, type, flexibleFdAvailable, id]
+  );
+  if (rowCount === 0) throw new Error(`No bank with id ${id}`);
+}
+
+export async function removeBank(id: number): Promise<void> {
+  const { rows: sourceRows } = await pool.query(`SELECT 1 FROM fd_data_source WHERE bank_id = $1`, [
+    id,
+  ]);
+  if (sourceRows.length > 0) {
+    throw new Error("Cannot delete this bank -- it still has a data source on file. Remove that first.");
+  }
+  const { rows: profileRows } = await pool.query(
+    `SELECT 1 FROM investor_profile_banks WHERE bank_id = $1`,
+    [id]
+  );
+  if (profileRows.length > 0) {
+    throw new Error("Cannot delete this bank -- at least one investor profile still references it.");
+  }
+  const { rowCount } = await pool.query(`DELETE FROM banks WHERE id = $1`, [id]);
+  if (rowCount === 0) throw new Error(`No bank with id ${id}`);
+}
+
+// --- fd_data_source: one row per bank (migration 017) ---
+
+export type FdDataSourceRow = {
+  id: number;
+  bank_id: number;
+  bank_name: string;
+  bank_type: BankType;
+  name: string | null;
+  source_uri: string;
+  alt_uri: string | null;
+  last_refreshed_date: string | null;
+  refresh_cadence_days: number;
+  /** Text of the tab/button to click (e.g. "Maturity", "Cumulative")
+   *  before taking the review screenshot -- see migration 019. Null when
+   *  the page has no payout-frequency tabs. Only affects the screenshot;
+   *  extraction always reads the full page text regardless. */
+  maturity_tab_label: string | null;
+};
+
+const FD_DATA_SOURCE_SELECT = `
+  SELECT fds.id, fds.bank_id, b.name AS bank_name, b.type AS bank_type,
+         fds.name, fds.source_uri, fds.alt_uri,
+         to_char(fds.last_refreshed_date, 'YYYY-MM-DD') AS last_refreshed_date,
+         fds.refresh_cadence_days, fds.maturity_tab_label
+  FROM fd_data_source fds
+  JOIN banks b ON b.id = fds.bank_id`;
+
+export async function listFdDataSources(): Promise<FdDataSourceRow[]> {
+  const { rows } = await pool.query<FdDataSourceRow>(`${FD_DATA_SOURCE_SELECT} ORDER BY b.name`);
+  return rows;
+}
+
+export async function getFdDataSourceById(id: number): Promise<FdDataSourceRow | null> {
+  const { rows } = await pool.query<FdDataSourceRow>(`${FD_DATA_SOURCE_SELECT} WHERE fds.id = $1`, [
+    id,
+  ]);
+  return rows[0] ?? null;
+}
+
+export async function addFdDataSource(
+  bankId: number,
+  name: string | null,
+  sourceUri: string,
+  altUri: string | null,
+  refreshCadenceDays: number,
+  maturityTabLabel: string | null
+): Promise<void> {
+  try {
+    await pool.query(
+      `INSERT INTO fd_data_source (bank_id, name, source_uri, alt_uri, refresh_cadence_days, maturity_tab_label)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [bankId, name, sourceUri, altUri, refreshCadenceDays, maturityTabLabel]
+    );
+  } catch (err) {
+    // 23505 = unique_violation (bank_id) -- this bank already has a source.
+    if ((err as { code?: string }).code === "23505") {
+      throw new Error("This bank already has a data source -- edit it instead of adding a duplicate.");
+    }
+    throw err;
+  }
+}
+
+export async function updateFdDataSource(
+  id: number,
+  name: string | null,
+  sourceUri: string,
+  altUri: string | null,
+  refreshCadenceDays: number,
+  maturityTabLabel: string | null
+): Promise<void> {
+  const { rowCount } = await pool.query(
+    `UPDATE fd_data_source SET name = $1, source_uri = $2, alt_uri = $3, refresh_cadence_days = $4,
+            maturity_tab_label = $5
+     WHERE id = $6`,
+    [name, sourceUri, altUri, refreshCadenceDays, maturityTabLabel, id]
+  );
+  if (rowCount === 0) throw new Error(`No FD data source with id ${id}`);
+}
+
+export async function removeFdDataSource(id: number): Promise<void> {
+  const { rows } = await pool.query(`SELECT 1 FROM fd_universe WHERE data_source_id = $1`, [id]);
+  if (rows.length > 0) {
+    throw new Error("Cannot delete this data source -- it still has FD rates on file. Remove those first.");
+  }
+  const { rowCount } = await pool.query(`DELETE FROM fd_data_source WHERE id = $1`, [id]);
+  if (rowCount === 0) throw new Error(`No FD data source with id ${id}`);
+}
+
+// --- fd_universe: tenure-range FD rates, keyed by data source (migration 017) ---
+
+export type FdUniverseRow = {
+  id: number;
+  data_source_id: number;
+  bank_id: number;
+  bank_name: string;
+  bank_type: BankType;
+  flexible_fd_available: boolean;
+  tenure_start_days: number;
+  tenure_end_days: number;
+  rate_pct: string;
+};
+
+export async function listFdUniverse(): Promise<FdUniverseRow[]> {
+  const { rows } = await pool.query<FdUniverseRow>(
+    `SELECT fu.id, fu.data_source_id, fds.bank_id, b.name AS bank_name, b.type AS bank_type,
+            b.flexible_fd_available, fu.tenure_start_days, fu.tenure_end_days, fu.rate_pct
+     FROM fd_universe fu
+     JOIN fd_data_source fds ON fds.id = fu.data_source_id
+     JOIN banks b ON b.id = fds.bank_id
+     ORDER BY b.name, fu.tenure_start_days`
+  );
+  return rows;
+}
+
+async function resolveFdDataSourceId(bankId: number): Promise<number> {
+  const { rows } = await pool.query<{ id: number }>(
+    `SELECT id FROM fd_data_source WHERE bank_id = $1`,
+    [bankId]
+  );
+  if (rows.length === 0) {
+    throw new Error("This bank has no configured data source yet -- add one first.");
+  }
+  return rows[0].id;
+}
+
+export async function addFdUniverseRate(
+  bankId: number,
+  tenureStartDays: number,
+  tenureEndDays: number,
+  ratePct: number
+): Promise<void> {
+  const dataSourceId = await resolveFdDataSourceId(bankId);
+  try {
+    await pool.query(
+      `INSERT INTO fd_universe (data_source_id, tenure_start_days, tenure_end_days, rate_pct)
+       VALUES ($1, $2, $3, $4)`,
+      [dataSourceId, tenureStartDays, tenureEndDays, ratePct]
+    );
+  } catch (err) {
+    // 23P01 = exclusion_violation -- this range overlaps an existing one
+    // for this bank, which would make "which band does X days fall into"
+    // ambiguous.
+    if ((err as { code?: string }).code === "23P01") {
+      throw new Error(
+        "This tenure range overlaps with an existing one for this bank -- adjust the range or edit the existing entry instead."
+      );
+    }
+    throw err;
+  }
+}
+
+export async function updateFdUniverseRate(
+  id: number,
+  tenureStartDays: number,
+  tenureEndDays: number,
+  ratePct: number
+): Promise<void> {
+  try {
+    const { rowCount } = await pool.query(
+      `UPDATE fd_universe SET tenure_start_days = $1, tenure_end_days = $2, rate_pct = $3
+       WHERE id = $4`,
+      [tenureStartDays, tenureEndDays, ratePct, id]
+    );
+    if (rowCount === 0) throw new Error(`No FD universe row with id ${id}`);
+  } catch (err) {
+    if ((err as { code?: string }).code === "23P01") {
+      throw new Error(
+        "This tenure range overlaps with an existing one for this bank -- adjust the range instead."
+      );
+    }
+    throw err;
+  }
+}
+
+export async function removeFdUniverseRate(id: number): Promise<void> {
+  const { rowCount } = await pool.query(`DELETE FROM fd_universe WHERE id = $1`, [id]);
+  if (rowCount === 0) throw new Error(`No FD universe row with id ${id}`);
+}
+
+type FdRateScrapeRate = {
+  tenure_start_days: number;
+  tenure_end_days: number;
+  // Only present on freshly-scraped rows (see extract.ts) -- review-display
+  // only, never written to fd_universe, so already-committed rows snapshotted
+  // into before_summary won't have one.
+  tenure_label?: string;
+  rate_pct: number;
+  women_specific_rate_pct: number | null;
+};
+
+type FdRateScrapeProposal = {
+  data_source_id: number;
+  rates: FdRateScrapeRate[];
+};
+
+/** Approve handler for propose_fd_rate_scrape -- a full transactional
+ *  replace of this bank's fd_universe rows, same shape as
+ *  setBanksForProfile's replace-all pattern. A scrape represents the
+ *  bank's current full rate card, not an incremental diff, so replacing
+ *  rather than merging is correct here. last_refreshed_date is stamped
+ *  only on approval (actually pulling + accepting fresh rates), not at
+ *  scrape time -- a rejected proposal shouldn't look like a successful
+ *  refresh. */
+async function applyFdRateScrape(input: FdRateScrapeProposal, db: Queryable): Promise<void> {
+  await db.query(`DELETE FROM fd_universe WHERE data_source_id = $1`, [input.data_source_id]);
+  for (const rate of input.rates) {
+    await db.query(
+      `INSERT INTO fd_universe (data_source_id, tenure_start_days, tenure_end_days, rate_pct, women_specific_rate_pct)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [
+        input.data_source_id,
+        rate.tenure_start_days,
+        rate.tenure_end_days,
+        rate.rate_pct,
+        rate.women_specific_rate_pct,
+      ]
+    );
+  }
+  await db.query(`UPDATE fd_data_source SET last_refreshed_date = NOW()::date WHERE id = $1`, [
+    input.data_source_id,
+  ]);
+}
+
+/** Stages a scrape result as a pending action rather than writing it
+ *  directly -- "never trust a parsed number silently," same principle
+ *  used elsewhere in this app. before_summary snapshots the bank's
+ *  current fd_universe rows so the review UI can show a diff; after
+ *  _summary carries the proposed rates plus the screenshot captured at
+ *  scrape time, so she can visually confirm the extraction before
+ *  approving. 24-hour TTL (vs. the 30-minute default) -- this isn't a
+ *  "decide right now" chat proposal, she may want to sit with the
+ *  screenshot and compare it against the live page first. */
+export async function stageFdRateScrapeProposal(
+  dataSourceId: number,
+  rates: FdRateScrapeRate[],
+  screenshotDataUri: string
+): Promise<number> {
+  const { rows: existingRows } = await pool.query(
+    `SELECT tenure_start_days, tenure_end_days, rate_pct, women_specific_rate_pct
+     FROM fd_universe WHERE data_source_id = $1 ORDER BY tenure_start_days`,
+    [dataSourceId]
+  );
+  return insertPendingAction({
+    toolName: "propose_fd_rate_scrape",
+    proposedInput: { data_source_id: dataSourceId, rates },
+    beforeSummary: { rates: existingRows },
+    afterSummary: { rates, screenshot_data_uri: screenshotDataUri },
+    ttlMinutes: 24 * 60,
+  });
+}
+
+// --- mf_data_source: true global singleton (migration 015 + 017) ---
+
+export type MfDataSourceRow = {
+  id: number;
+  name: string | null;
+  source_uri: string | null;
+  alt_uri: string | null;
+  last_refreshed_date: string | null;
+  refresh_cadence_days: number;
+};
+
+export async function getMfDataSource(): Promise<MfDataSourceRow> {
+  const { rows } = await pool.query<MfDataSourceRow>(
+    `SELECT id, name, source_uri, alt_uri,
+            to_char(last_refreshed_date, 'YYYY-MM-DD') AS last_refreshed_date,
+            refresh_cadence_days
+     FROM mf_data_source WHERE id = 1`
+  );
+  return rows[0];
+}
+
+export async function updateMfDataSource(
+  name: string | null,
+  sourceUri: string,
+  altUri: string | null,
+  refreshCadenceDays: number
+): Promise<void> {
+  await pool.query(
+    `UPDATE mf_data_source SET name = $1, source_uri = $2, alt_uri = $3, refresh_cadence_days = $4
+     WHERE id = 1`,
+    [name, sourceUri, altUri, refreshCadenceDays]
+  );
+}
+
+/** The ongoing daily NAV feed -- unlike mf-scraper/backfill.ts's one-
+ *  time historical pull per fund from mfapi.in, this is a single fetch
+ *  of AMFI's whole-market NAVAll.txt (one row per scheme, today's NAV
+ *  only) matched against whatever funds already exist in mf_universe.
+ *  Scheme codes not in the catalog are silently ignored -- this app only
+ *  ever wants NAVs for curated funds, not all ~40,000 schemes AMFI
+ *  tracks. Same derived-column refresh as backfillMfNavs: return
+ *  columns and holdings' current_value get recomputed for every touched
+ *  fund in the same transaction as the NAV insert. Safe to run in a
+ *  single request despite covering every curated fund at once (unlike a
+ *  hypothetical bulk per-fund backfill) because it's exactly one
+ *  external fetch, not N -- the per-fund cost is pure in-memory parsing
+ *  and cheap DB writes. */
+export async function refreshMfDataSource(): Promise<{ matched: number; inserted: number }> {
+  const source = await getMfDataSource();
+  if (!source.source_uri) {
+    throw new Error("MF data source has no source_uri configured.");
+  }
+  const text = await fetchAmfiNavAll(source.source_uri);
+  const parsedRows = parseAmfiNavAll(text);
+
+  const { rows: catalogRows } = await pool.query<{ id: number; scheme_code: string }>(
+    `SELECT id, scheme_code FROM mf_universe`
+  );
+  const idByCode = new Map(catalogRows.map((r) => [r.scheme_code, r.id]));
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    let inserted = 0;
+    const touchedFundIds = new Set<number>();
+    for (const row of parsedRows) {
+      const mfUniverseId = idByCode.get(row.schemeCode);
+      if (mfUniverseId === undefined) continue;
+      const { rowCount } = await client.query(
+        `INSERT INTO mf_navs (mf_universe_id, nav_date, nav) VALUES ($1, $2, $3)
+         ON CONFLICT (mf_universe_id, nav_date) DO NOTHING`,
+        [mfUniverseId, row.navDate, row.nav]
+      );
+      if (rowCount) inserted += rowCount;
+      touchedFundIds.add(mfUniverseId);
+    }
+    for (const mfUniverseId of touchedFundIds) {
+      await client.query(`UPDATE mf_universe SET last_refreshed_date = NOW()::date WHERE id = $1`, [
+        mfUniverseId,
+      ]);
+      await recomputeMfReturns(mfUniverseId, client);
+      await recomputeHoldingsCurrentValue(mfUniverseId, client);
+    }
+    await client.query(`UPDATE mf_data_source SET last_refreshed_date = NOW()::date WHERE id = 1`);
+    await client.query("COMMIT");
+    return { matched: touchedFundIds.size, inserted };
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+// --- MF screener -- F5.1 investor profiles ---
+
+export type InvestorGender = "male" | "female";
+
+export type InvestorProfileRow = {
+  id: number;
+  name: string;
+  gender: InvestorGender | null;
+  created_at: string;
+};
+
+export async function listInvestorProfiles(): Promise<InvestorProfileRow[]> {
+  const { rows } = await pool.query<InvestorProfileRow>(
+    `SELECT id, name, gender, created_at FROM investor_profiles ORDER BY name`
+  );
+  return rows;
+}
+
+export async function addInvestorProfile(name: string, gender: InvestorGender): Promise<void> {
+  try {
+    await pool.query(`INSERT INTO investor_profiles (name, gender) VALUES ($1, $2)`, [name, gender]);
+  } catch (err) {
+    if ((err as { code?: string }).code === "23505") {
+      throw new Error(`A profile named "${name}" already exists.`);
+    }
+    throw err;
+  }
+}
+
+export async function removeInvestorProfile(id: number): Promise<void> {
+  const { rowCount } = await pool.query(`DELETE FROM investor_profiles WHERE id = $1`, [id]);
+  if (rowCount === 0) throw new Error(`No investor profile with id ${id}`);
+}
+
+export type ProfileBankRow = {
+  bank_id: number;
+  bank_name: string;
+  bank_type: BankType;
+  is_preferred: boolean;
+};
+
+export async function listBanksForProfile(profileId: number): Promise<ProfileBankRow[]> {
+  const { rows } = await pool.query<ProfileBankRow>(
+    `SELECT ipb.bank_id, b.name AS bank_name, b.type AS bank_type, ipb.is_preferred
+     FROM investor_profile_banks ipb
+     JOIN banks b ON b.id = ipb.bank_id
+     WHERE ipb.investor_profile_id = $1
+     ORDER BY ipb.is_preferred DESC, b.name`,
+    [profileId]
+  );
+  return rows;
+}
+
+/** Replaces the whole bank list for a profile in one go -- the UI is a
+ *  single-select preferred + multi-select additional, so "set everything
+ *  at once" is the natural shape, not incremental add/remove. Transactional
+ *  so a failure partway through never leaves the profile with, say, two
+ *  preferred banks or a half-updated list. */
+export async function setBanksForProfile(
+  profileId: number,
+  preferredBankId: number | null,
+  additionalBankIds: number[]
+): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`DELETE FROM investor_profile_banks WHERE investor_profile_id = $1`, [
+      profileId,
+    ]);
+    if (preferredBankId !== null) {
+      await client.query(
+        `INSERT INTO investor_profile_banks (investor_profile_id, bank_id, is_preferred)
+         VALUES ($1, $2, true)`,
+        [profileId, preferredBankId]
+      );
+    }
+    for (const bankId of additionalBankIds) {
+      if (bankId === preferredBankId) continue;
+      await client.query(
+        `INSERT INTO investor_profile_banks (investor_profile_id, bank_id, is_preferred)
+         VALUES ($1, $2, false)`,
+        [profileId, bankId]
+      );
+    }
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+// --- mf_universe: curated fund catalog (migration 021) ---
+
+export type MfCategory = "equity" | "fixed_income" | "hybrid";
+export type MfCapSize = "large" | "mid" | "small" | "diversified";
+
+export type MfUniverseRow = {
+  id: number;
+  scheme_code: string;
+  isin: string | null;
+  name: string;
+  amc_name: string;
+  category: MfCategory;
+  sub_category: string;
+  cap_size: MfCapSize | null;
+  is_benchmark: boolean;
+  expense_ratio_pct: string | null;
+  latest_return_pct: string | null;
+  return_6m_pct: string | null;
+  return_1y_pct: string | null;
+  return_3y_pct: string | null;
+  return_5y_pct: string | null;
+  last_refreshed_date: string | null;
+  created_at: string;
+};
+
+const MF_UNIVERSE_SELECT = `
+  SELECT id, scheme_code, isin, name, amc_name, category, sub_category, cap_size, is_benchmark,
+         expense_ratio_pct, latest_return_pct, return_6m_pct, return_1y_pct, return_3y_pct,
+         return_5y_pct, to_char(last_refreshed_date, 'YYYY-MM-DD') AS last_refreshed_date, created_at
+  FROM mf_universe`;
+
+export async function listMfUniverse(): Promise<MfUniverseRow[]> {
+  const { rows } = await pool.query<MfUniverseRow>(`${MF_UNIVERSE_SELECT} ORDER BY category, name`);
+  return rows;
+}
+
+export async function getMfUniverseFundById(id: number): Promise<MfUniverseRow | null> {
+  const { rows } = await pool.query<MfUniverseRow>(`${MF_UNIVERSE_SELECT} WHERE mf_universe.id = $1`, [id]);
+  return rows[0] ?? null;
+}
+
+/** Fields a human curates directly -- excludes is_benchmark (only ever
+ *  set via the single-fund add/edit form, not the CSV bulk path) and the
+ *  computed return columns (filled by a future refresh job, not entered
+ *  by hand). */
+export type MfUniverseInput = {
+  scheme_code: string;
+  isin: string | null;
+  name: string;
+  amc_name: string;
+  category: MfCategory;
+  sub_category: string;
+  cap_size: MfCapSize | null;
+  expense_ratio_pct: number | null;
+};
+
+export async function addMfUniverseFund(input: MfUniverseInput, isBenchmark: boolean): Promise<void> {
+  try {
+    await pool.query(
+      `INSERT INTO mf_universe (scheme_code, isin, name, amc_name, category, sub_category, cap_size, expense_ratio_pct, is_benchmark)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      [
+        input.scheme_code,
+        input.isin,
+        input.name,
+        input.amc_name,
+        input.category,
+        input.sub_category,
+        input.cap_size,
+        input.expense_ratio_pct,
+        isBenchmark,
+      ]
+    );
+  } catch (err) {
+    if ((err as { code?: string }).code === "23505") {
+      throw new Error(`A fund with scheme_code "${input.scheme_code}" already exists.`);
+    }
+    throw err;
+  }
+}
+
+export async function updateMfUniverseFund(
+  id: number,
+  input: MfUniverseInput,
+  isBenchmark: boolean
+): Promise<void> {
+  const { rowCount } = await pool.query(
+    `UPDATE mf_universe SET scheme_code = $1, isin = $2, name = $3, amc_name = $4, category = $5,
+            sub_category = $6, cap_size = $7, expense_ratio_pct = $8, is_benchmark = $9
+     WHERE id = $10`,
+    [
+      input.scheme_code,
+      input.isin,
+      input.name,
+      input.amc_name,
+      input.category,
+      input.sub_category,
+      input.cap_size,
+      input.expense_ratio_pct,
+      isBenchmark,
+      id,
+    ]
+  );
+  if (rowCount === 0) throw new Error(`No fund with id ${id}`);
+}
+
+/** Only blocks on mf_holdings -- real, irreplaceable data about an
+ *  investor's actual money. mf_navs is deliberately NOT guarded here:
+ *  it's a re-fetchable cache (cheap to rebuild from mfapi.in/AMFI any
+ *  time), not something worth blocking a delete over, so its FK is
+ *  ON DELETE CASCADE at the DB level (migration 022) -- removing a fund
+ *  that was added by mistake, even after its NAV history was backfilled,
+ *  just works, no manual cleanup step first. */
+export async function removeMfUniverseFund(id: number): Promise<void> {
+  const { rows: holdingRows } = await pool.query(
+    `SELECT 1 FROM mf_holdings WHERE mf_universe_id = $1`,
+    [id]
+  );
+  if (holdingRows.length > 0) {
+    throw new Error("Cannot delete this fund -- at least one investor profile still holds it.");
+  }
+  const { rowCount } = await pool.query(`DELETE FROM mf_universe WHERE id = $1`, [id]);
+  if (rowCount === 0) throw new Error(`No fund with id ${id}`);
+}
+
+/** Writes a fund's fetched historical NAV series into mf_navs. Additive,
+ *  not a replace-all: ON CONFLICT DO NOTHING per row, so re-running a
+ *  backfill (e.g. to fill in days mfapi.in added since the last pull) is
+ *  cheap and idempotent rather than needing its own "already backfilled"
+ *  tracking. Stamps last_refreshed_date the same way a successful FD
+ *  refresh does -- this *is* this fund's refresh, even though it's a
+ *  one-time bootstrap rather than a recurring job. */
+// Lookback window (in days, 30/365-day convention matching this app's FD
+// tenure math) and whether the period is annualized (CAGR) or a plain
+// point-to-point change. Settled 2026-11-26: 3y/5y are CAGR -- the
+// standard, comparable way trailing returns beyond 1 year are quoted (a
+// bare "3yr: 45%" is far less useful for comparing funds than "3yr CAGR:
+// 13.2% p.a."); 1y's CAGR and plain-change formulas are mathematically
+// identical over exactly one year, so it's listed as plain for simplicity.
+// latest_return_pct is a 1-month trailing return (its original "since we
+// started tracking this fund" meaning only made sense before backfill
+// existed, when mf_navs only accumulated forward from whenever a fund was
+// added).
+const RETURN_PERIODS: { column: string; lookbackDays: number; annualizeYears: number | null }[] = [
+  { column: "latest_return_pct", lookbackDays: 30, annualizeYears: null },
+  { column: "return_6m_pct", lookbackDays: 182, annualizeYears: null },
+  { column: "return_1y_pct", lookbackDays: 365, annualizeYears: null },
+  { column: "return_3y_pct", lookbackDays: 1095, annualizeYears: 3 },
+  { column: "return_5y_pct", lookbackDays: 1825, annualizeYears: 5 },
+];
+
+// A lookback target (e.g. "30 days ago") rarely has a NAV on that exact
+// date -- NAVs only exist on business days, and Indian market holiday
+// clusters (Diwali, long weekends) can skip a handful of consecutive
+// days. "Closest available NAV on or before the target" absorbs that
+// normally. This bounds how far off "closest" is allowed to be before
+// treating the period as not computable instead of silently using a
+// mismatched date -- catches a real gap in the data (not just a holiday),
+// not a holiday itself.
+const NAV_DATE_TOLERANCE_DAYS = 10;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+async function findNavOnOrBefore(
+  client: Queryable,
+  mfUniverseId: number,
+  targetDate: Date
+): Promise<{ nav: number; navDate: Date } | null> {
+  const { rows } = await client.query(
+    `SELECT nav, nav_date FROM mf_navs
+     WHERE mf_universe_id = $1 AND nav_date <= $2
+     ORDER BY nav_date DESC LIMIT 1`,
+    [mfUniverseId, targetDate.toISOString().slice(0, 10)]
+  );
+  if (rows.length === 0) return null;
+  return { nav: Number(rows[0].nav), navDate: new Date(rows[0].nav_date) };
+}
+
+async function getLatestNav(
+  mfUniverseId: number,
+  db: Queryable
+): Promise<{ nav: number; navDate: Date } | null> {
+  const { rows } = await db.query(
+    `SELECT nav, nav_date FROM mf_navs WHERE mf_universe_id = $1 ORDER BY nav_date DESC LIMIT 1`,
+    [mfUniverseId]
+  );
+  if (rows.length === 0) return null;
+  return { nav: Number(rows[0].nav), navDate: new Date(rows[0].nav_date) };
+}
+
+/** Recomputes a fund's 5 return columns from its own mf_navs history --
+ *  never trusts a third party's return calculation (see F3/F5.2 in
+ *  design_considerations.md), always derived from the raw NAVs this app
+ *  already has. A newer fund without enough history for a given period
+ *  (or a fund with a genuine data gap wider than the tolerance above)
+ *  gets null for that column, not an extrapolated/wrong number -- the
+ *  same "named gap, not silently forced" treatment used everywhere else
+ *  in this feature. Takes the same Queryable duck-type as the rest of
+ *  this file so it can run inside an existing transaction (see
+ *  backfillMfNavs) or standalone against the shared pool. */
+export async function recomputeMfReturns(mfUniverseId: number, db: Queryable = pool): Promise<void> {
+  const latest = await getLatestNav(mfUniverseId, db);
+  if (!latest) return;
+
+  const { nav: latestNav, navDate: latestDate } = latest;
+
+  const values: (number | null)[] = [];
+  for (const period of RETURN_PERIODS) {
+    const target = new Date(latestDate.getTime() - period.lookbackDays * MS_PER_DAY);
+    const found = await findNavOnOrBefore(db, mfUniverseId, target);
+    if (!found || Math.abs(found.navDate.getTime() - target.getTime()) / MS_PER_DAY > NAV_DATE_TOLERANCE_DAYS) {
+      values.push(null);
+      continue;
+    }
+    const ratio = latestNav / found.nav;
+    const pct = period.annualizeYears
+      ? (Math.pow(ratio, 1 / period.annualizeYears) - 1) * 100
+      : (ratio - 1) * 100;
+    values.push(Number(pct.toFixed(2)));
+  }
+
+  await db.query(
+    `UPDATE mf_universe
+     SET latest_return_pct = $1, return_6m_pct = $2, return_1y_pct = $3,
+         return_3y_pct = $4, return_5y_pct = $5
+     WHERE id = $6`,
+    [...values, mfUniverseId]
+  );
+}
+
+/** One-off version of the fixed RETURN_PERIODS above, for an arbitrary
+ *  N-month lookback (e.g. "return over the last 27 months") rather than
+ *  one of the 5 fixed columns -- not persisted anywhere, just computed
+ *  on demand. Same lookback-days formula as RETURN_PERIODS (floor(months
+ *  * 365/12) -- floor, not round, confirmed by cross-checking against
+ *  the live API: round(6 * 365/12) = 183, one day off from
+ *  RETURN_PERIODS' hardcoded 182 for 6 months, while floor reproduces
+ *  all 5 of 30/182/365/1095/1825 at months=1/6/12/36/60 exactly) and the
+ *  same "on or before, within NAV_DATE_TOLERANCE_DAYS" gap tolerance --
+ *  a real gap still yields null, not a wrong number. Annualized (CAGR)
+ *  for periods over a year, plain point-to-point otherwise, matching
+ *  the existing convention (3y/5y are CAGR, 1mo/6m/1y are plain) rather
+ *  than inventing a different rule for custom periods. Keyed by
+ *  scheme_code (not mf_universe_id) since that's the identifier a
+ *  caller outside this file actually has. */
+export async function calculateCustomPeriodReturn(
+  schemeCode: string,
+  months: number
+): Promise<number | null> {
+  if (!Number.isInteger(months) || months < 1 || months > 60) {
+    throw new Error("months must be an integer between 1 and 60.");
+  }
+  const { rows } = await pool.query<{ id: number }>(
+    `SELECT id FROM mf_universe WHERE scheme_code = $1`,
+    [schemeCode]
+  );
+  if (rows.length === 0) {
+    throw new Error(`No fund with scheme_code "${schemeCode}" in the MF universe catalog.`);
+  }
+  const mfUniverseId = rows[0].id;
+
+  const latest = await getLatestNav(mfUniverseId, pool);
+  if (!latest) return null;
+
+  const lookbackDays = Math.floor(months * (365 / 12));
+  const target = new Date(latest.navDate.getTime() - lookbackDays * MS_PER_DAY);
+  const found = await findNavOnOrBefore(pool, mfUniverseId, target);
+  if (!found || Math.abs(found.navDate.getTime() - target.getTime()) / MS_PER_DAY > NAV_DATE_TOLERANCE_DAYS) {
+    return null;
+  }
+
+  const ratio = latest.nav / found.nav;
+  const annualizeYears = months > 12 ? months / 12 : null;
+  const pct = annualizeYears ? (Math.pow(ratio, 1 / annualizeYears) - 1) * 100 : (ratio - 1) * 100;
+  return Number(pct.toFixed(2));
+}
+
+/** Keeps every holding of this fund (across every investor profile) in
+ *  sync with its latest known NAV -- current_value = units * latest NAV,
+ *  converted to this app's Rs-Lakhs convention. Never trusted from an
+ *  import (see F5.2, 2026-11-27): same "derive, don't import" principle
+ *  already applied to the return columns above. One UPDATE across every
+ *  matching holding, since current_value only depends on the fund and
+ *  the holding's own units, not on which specific holding triggered the
+ *  recompute. A holding with no units, or a fund with no NAV history
+ *  yet, gets/keeps current_value null rather than a stale or wrong
+ *  number -- a Regular-plan holding's current_value is a named
+ *  approximation using the Direct-plan NAV series (see mf_holdings'
+ *  schema comment), not a gap. */
+export async function recomputeHoldingsCurrentValue(
+  mfUniverseId: number,
+  db: Queryable = pool
+): Promise<void> {
+  const latest = await getLatestNav(mfUniverseId, db);
+  await db.query(
+    `UPDATE mf_holdings
+     SET current_value = CASE WHEN units IS NOT NULL AND $1::numeric IS NOT NULL
+                               THEN ROUND((units * $1) / 100000, 2)
+                               ELSE NULL END
+     WHERE mf_universe_id = $2`,
+    [latest ? latest.nav : null, mfUniverseId]
+  );
+}
+
+/** Bulk, DB-only companion to recomputeMfReturns -- recomputes every
+ *  fund's return columns from whatever mf_navs history already exists,
+ *  without fetching anything externally. Safe to run across the whole
+ *  mf_universe in one request, unlike a bulk NAV backfill (which would
+ *  mean looping N external mfapi.in calls per request and risking a
+ *  timeout) -- this is pure arithmetic over rows already in Postgres.
+ *  Returns the number of funds touched. */
+export async function recomputeAllMfReturns(): Promise<number> {
+  const { rows } = await pool.query<{ id: number }>(`SELECT id FROM mf_universe`);
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    for (const { id } of rows) {
+      await recomputeMfReturns(id, client);
+    }
+    await client.query("COMMIT");
+    return rows.length;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function backfillMfNavs(
+  mfUniverseId: number,
+  navs: { navDate: string; nav: number }[]
+): Promise<number> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    let inserted = 0;
+    for (const { navDate, nav } of navs) {
+      const { rowCount } = await client.query(
+        `INSERT INTO mf_navs (mf_universe_id, nav_date, nav) VALUES ($1, $2, $3)
+         ON CONFLICT (mf_universe_id, nav_date) DO NOTHING`,
+        [mfUniverseId, navDate, nav]
+      );
+      if (rowCount) inserted += rowCount;
+    }
+    await client.query(`UPDATE mf_universe SET last_refreshed_date = NOW()::date WHERE id = $1`, [
+      mfUniverseId,
+    ]);
+    // Same transaction as the NAV insert above -- either both land or
+    // neither does, so the return columns can never reflect a different
+    // (older or partially-written) set of NAVs than what's actually
+    // stored, even if this step somehow failed on its own.
+    await recomputeMfReturns(mfUniverseId, client);
+    // Any holding of this fund has its current_value derived from the
+    // same latest NAV -- recompute it here too, so "Backfill NAVs" is
+    // the one place both derived numbers get refreshed.
+    await recomputeHoldingsCurrentValue(mfUniverseId, client);
+    await client.query("COMMIT");
+    return inserted;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+/** Bulk CSV-upload path -- always upserts with is_benchmark excluded from
+ *  the UPDATE clause, so re-uploading a revised CSV never resets a fund
+ *  that was separately flagged as a benchmark back to false; it only
+ *  ever defaults false on a genuinely new INSERT (the column's own DB
+ *  default). Keyed on scheme_code (its own UNIQUE constraint), not id,
+ *  since a human re-curating a CSV has no reason to know internal ids.
+ *  All-or-nothing: one transaction, same as setBanksForProfile's
+ *  replace-all pattern -- the caller (routes/api.ts) is expected to have
+ *  already validated every row before this is called. */
+export async function bulkUpsertMfUniverseFunds(rows: MfUniverseInput[]): Promise<number> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    for (const row of rows) {
+      await client.query(
+        `INSERT INTO mf_universe (scheme_code, isin, name, amc_name, category, sub_category, cap_size, expense_ratio_pct)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (scheme_code) DO UPDATE SET
+           isin = EXCLUDED.isin,
+           name = EXCLUDED.name,
+           amc_name = EXCLUDED.amc_name,
+           category = EXCLUDED.category,
+           sub_category = EXCLUDED.sub_category,
+           cap_size = EXCLUDED.cap_size,
+           expense_ratio_pct = EXCLUDED.expense_ratio_pct`,
+        [
+          row.scheme_code,
+          row.isin,
+          row.name,
+          row.amc_name,
+          row.category,
+          row.sub_category,
+          row.cap_size,
+          row.expense_ratio_pct,
+        ]
+      );
+    }
+    await client.query("COMMIT");
+    return rows.length;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+// --- mf_holdings: what an investor profile actually holds (migration 021) ---
+
+export type MfHoldingRow = {
+  id: number;
+  investor_profile_id: number;
+  mf_universe_id: number;
+  scheme_code: string;
+  fund_name: string;
+  category: MfCategory;
+  cap_size: MfCapSize | null;
+  is_direct: boolean;
+  units: string | null;
+  invested_value: string | null;
+  current_value: string | null;
+  xirr_pct: string | null;
+  first_transaction_date: string | null;
+  underperforming: boolean;
+  created_at: string;
+  annualized_return_pct: number | null;
+};
+
+const MF_HOLDINGS_SELECT = `
+  SELECT h.id, h.investor_profile_id, h.mf_universe_id, u.scheme_code, u.name AS fund_name,
+         u.category, u.cap_size, h.is_direct, h.units, h.invested_value, h.current_value,
+         h.xirr_pct, to_char(h.first_transaction_date, 'YYYY-MM-DD') AS first_transaction_date,
+         h.underperforming, h.created_at
+  FROM mf_holdings h
+  JOIN mf_universe u ON u.id = h.mf_universe_id`;
+
+/** Proxy for a holding's own annualized return, from first_transaction_
+ *  date -- NOT a real XIRR (see F5.2, 2026-11-27 decision not to build a
+ *  cashflow solver): assumes the whole invested_value went in on a
+ *  single date, which is wrong for a SIP or multiple purchase lots
+ *  merged into one holding row (see the "combine lots" decision). Still
+ *  strictly more useful than the plain, non-annualized absolute return
+ *  for comparing holdings of different ages. Null whenever any input is
+ *  missing or the holding period isn't positive, not a divide-by-zero
+ *  or negative-base NaN. */
+function computeAnnualizedReturnPct(
+  currentValue: string | null,
+  investedValue: string | null,
+  firstTransactionDate: string | null
+): number | null {
+  if (currentValue === null || investedValue === null || firstTransactionDate === null) return null;
+  const current = Number(currentValue);
+  const invested = Number(investedValue);
+  if (invested <= 0) return null;
+  const daysHeld = (Date.now() - new Date(firstTransactionDate).getTime()) / (24 * 60 * 60 * 1000);
+  if (daysHeld <= 0) return null;
+  const yearsHeld = daysHeld / 365;
+  const pct = (Math.pow(current / invested, 1 / yearsHeld) - 1) * 100;
+  return Number(pct.toFixed(2));
+}
+
+export async function listMfHoldingsForProfile(profileId: number): Promise<MfHoldingRow[]> {
+  const { rows } = await pool.query<Omit<MfHoldingRow, "annualized_return_pct">>(
+    `${MF_HOLDINGS_SELECT} WHERE h.investor_profile_id = $1 ORDER BY u.name`,
+    [profileId]
+  );
+  return rows.map((row) => ({
+    ...row,
+    annualized_return_pct: computeAnnualizedReturnPct(
+      row.current_value,
+      row.invested_value,
+      row.first_transaction_date
+    ),
+  }));
+}
+
+/** Fields the manual add/edit form sets directly. invested_value is
+ *  entered (and stored) in Rs Lakhs here, matching every other
+ *  hand-typed amount in this app (investment_buckets, lump sums, etc.)
+ *  -- unlike the CSV bulk path below, which takes raw Rupees straight
+ *  from a CAS export and converts. current_value is deliberately NOT
+ *  settable here (see recomputeHoldingsCurrentValue, 2026-11-27) --
+ *  derived from units * latest NAV after every add/edit, never trusted
+ *  from an import or hand entry, same "derive, don't import" principle
+ *  as the return columns. xirr_pct is never derived either (no source
+ *  gives a real XIRR without a cashflow solver this app doesn't have
+ *  yet) -- it only ever comes from manual entry here, if the investor
+ *  looks it up elsewhere. */
+export type MfHoldingInput = {
+  mf_universe_id: number;
+  is_direct: boolean;
+  units: number | null;
+  invested_value: number | null;
+  xirr_pct: number | null;
+  first_transaction_date: string | null;
+  underperforming: boolean;
+};
+
+export async function addMfHolding(profileId: number, input: MfHoldingInput): Promise<void> {
+  try {
+    await pool.query(
+      `INSERT INTO mf_holdings (investor_profile_id, mf_universe_id, is_direct, units, invested_value, xirr_pct, first_transaction_date, underperforming)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+      [
+        profileId,
+        input.mf_universe_id,
+        input.is_direct,
+        input.units,
+        input.invested_value,
+        input.xirr_pct,
+        input.first_transaction_date,
+        input.underperforming,
+      ]
+    );
+  } catch (err) {
+    if ((err as { code?: string }).code === "23505") {
+      throw new Error("This profile already has a holding for this fund and plan type (Direct/Regular).");
+    }
+    throw err;
+  }
+  await recomputeHoldingsCurrentValue(input.mf_universe_id);
+}
+
+export async function updateMfHolding(id: number, input: MfHoldingInput): Promise<void> {
+  const { rowCount } = await pool.query(
+    `UPDATE mf_holdings SET mf_universe_id = $1, is_direct = $2, units = $3, invested_value = $4,
+            xirr_pct = $5, first_transaction_date = $6, underperforming = $7
+     WHERE id = $8`,
+    [
+      input.mf_universe_id,
+      input.is_direct,
+      input.units,
+      input.invested_value,
+      input.xirr_pct,
+      input.first_transaction_date,
+      input.underperforming,
+      id,
+    ]
+  );
+  if (rowCount === 0) throw new Error(`No holding with id ${id}`);
+  await recomputeHoldingsCurrentValue(input.mf_universe_id);
+}
+
+export async function removeMfHolding(id: number): Promise<void> {
+  const { rowCount } = await pool.query(`DELETE FROM mf_holdings WHERE id = $1`, [id]);
+  if (rowCount === 0) throw new Error(`No holding with id ${id}`);
+}
+
+/** Bulk CSV-upload path, mirroring a MFCentral/CAS "Portfolio Details"
+ *  export -- which never includes an AMFI scheme code (confirmed against
+ *  a real CAS file, 2026-11-27), only a free-text scheme name. Each row
+ *  is matched against mf_universe by exact (trimmed, case-insensitive)
+ *  name; an unmatched or ambiguous name fails the whole upload with a
+ *  named error rather than guessing via fuzzy matching -- a holding
+ *  silently attached to the wrong fund is worse than a rejected upload.
+ *  invested_value arrives as raw Rupees (what a CAS export actually
+ *  shows) and is converted to this app's Rs-Lakhs convention here, not
+ *  by the caller. current_value isn't a column here at all -- it's
+ *  derived from units * latest NAV after the insert below, same as the
+ *  manual add/edit path (see recomputeHoldingsCurrentValue).
+ *
+ *  Whole-profile replace-all, same shape as setBanksForProfile: nothing
+ *  is deleted until every row has resolved cleanly, so a bad upload
+ *  never leaves a profile with a partially-wiped holdings list. */
+export type MfHoldingCsvRow = {
+  scheme_name: string;
+  is_direct: boolean;
+  units: number;
+  invested_value: number | null;
+  first_transaction_date: string | null;
+  underperforming: boolean;
+};
+
+export async function replaceMfHoldingsForProfile(
+  profileId: number,
+  rows: MfHoldingCsvRow[]
+): Promise<number> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    const resolved: { mfUniverseId: number; row: MfHoldingCsvRow }[] = [];
+    const errors: string[] = [];
+    for (const [i, row] of rows.entries()) {
+      const { rows: matches } = await client.query<{ id: number }>(
+        `SELECT id FROM mf_universe WHERE lower(trim(name)) = lower(trim($1))`,
+        [row.scheme_name]
+      );
+      if (matches.length === 0) {
+        errors.push(
+          `Row ${i + 1}: no fund named "${row.scheme_name}" in the MF universe catalog -- add it there first, then re-upload.`
+        );
+      } else if (matches.length > 1) {
+        errors.push(`Row ${i + 1}: "${row.scheme_name}" matches more than one catalog fund.`);
+      } else {
+        resolved.push({ mfUniverseId: matches[0].id, row });
+      }
+    }
+    if (errors.length > 0) {
+      throw new Error(errors.join(" "));
+    }
+
+    await client.query(`DELETE FROM mf_holdings WHERE investor_profile_id = $1`, [profileId]);
+    const touchedFundIds = new Set<number>();
+    for (const { mfUniverseId, row } of resolved) {
+      await client.query(
+        `INSERT INTO mf_holdings (investor_profile_id, mf_universe_id, is_direct, units, invested_value, first_transaction_date, underperforming)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [
+          profileId,
+          mfUniverseId,
+          row.is_direct,
+          row.units,
+          row.invested_value === null ? null : row.invested_value / 100000,
+          row.first_transaction_date,
+          row.underperforming,
+        ]
+      );
+      touchedFundIds.add(mfUniverseId);
+    }
+    for (const mfUniverseId of touchedFundIds) {
+      await recomputeHoldingsCurrentValue(mfUniverseId, client);
+    }
+    await client.query("COMMIT");
+    return resolved.length;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+// --- ongoing_sips: recurring SIP plans + their monthly ledger (migration 023) ---
+
+export type OngoingSipRow = {
+  id: number;
+  mf_holdings_id: number;
+  fund_name: string;
+  is_direct: boolean;
+  monthly_amount: string;
+  start_date: string;
+  is_active: boolean;
+  created_at: string;
+  total_sip_so_far: string;
+  next_due_date: string;
+};
+
+const ONGOING_SIPS_SELECT = `
+  SELECT s.id, s.mf_holdings_id, u.name AS fund_name, h.is_direct, s.monthly_amount,
+         to_char(s.start_date, 'YYYY-MM-DD') AS start_date, s.is_active, s.created_at,
+         COALESCE(SUM(i.amount), 0) AS total_sip_so_far,
+         to_char(COALESCE(MAX(i.payment_date), s.start_date) + INTERVAL '1 month', 'YYYY-MM-DD') AS next_due_date
+  FROM ongoing_sips s
+  JOIN mf_holdings h ON h.id = s.mf_holdings_id
+  JOIN mf_universe u ON u.id = h.mf_universe_id
+  LEFT JOIN sip_installments i ON i.ongoing_sip_id = s.id`;
+
+export async function listOngoingSipsForProfile(profileId: number): Promise<OngoingSipRow[]> {
+  const { rows } = await pool.query<OngoingSipRow>(
+    `${ONGOING_SIPS_SELECT}
+     WHERE h.investor_profile_id = $1
+     GROUP BY s.id, u.name, h.is_direct, s.monthly_amount, s.start_date, s.is_active, s.created_at
+     ORDER BY u.name`,
+    [profileId]
+  );
+  return rows;
+}
+
+/** Records one monthly payment against a plan -- shared by both
+ *  createOngoingSip (the plan's first installment) and
+ *  recordSipInstallment (every month after), so "set up a SIP" and
+ *  "record next month" can never drift into different behavior. Buys
+ *  units at the NAV on or before paymentDate (same NAV_DATE_TOLERANCE_
+ *  DAYS tolerance as the return columns) and adds them to the
+ *  holding's units alongside the invested_value bump -- current_value
+ *  is recomputed afterward so it reflects the new money immediately,
+ *  not just invested_value. A fund with no NAV data that close yet
+ *  still gets the payment recorded; units_bought is null in that case
+ *  (a named gap, not a reason to block recording real money paid in). */
+async function applyInstallment(
+  client: Queryable,
+  ongoingSipId: number,
+  mfHoldingsId: number,
+  paymentDate: string,
+  amount: number
+): Promise<void> {
+  const { rows: holdingRows } = await client.query(`SELECT mf_universe_id FROM mf_holdings WHERE id = $1`, [
+    mfHoldingsId,
+  ]);
+  if (holdingRows.length === 0) throw new Error(`No holding with id ${mfHoldingsId}`);
+  const mfUniverseId = Number(holdingRows[0].mf_universe_id);
+
+  const found = await findNavOnOrBefore(client, mfUniverseId, new Date(paymentDate));
+  const unitsBought =
+    found && Math.abs(found.navDate.getTime() - new Date(paymentDate).getTime()) / MS_PER_DAY <= NAV_DATE_TOLERANCE_DAYS
+      ? Number(((amount * 100000) / found.nav).toFixed(4))
+      : null;
+
+  try {
+    await client.query(
+      `INSERT INTO sip_installments (ongoing_sip_id, payment_date, amount, units_bought)
+       VALUES ($1, $2, $3, $4)`,
+      [ongoingSipId, paymentDate, amount, unitsBought]
+    );
+  } catch (err) {
+    if ((err as { code?: string }).code === "23505") {
+      throw new Error(`A payment is already recorded for ${paymentDate} on this SIP.`);
+    }
+    throw err;
+  }
+
+  await client.query(
+    `UPDATE mf_holdings
+     SET invested_value = COALESCE(invested_value, 0) + $1,
+         units = COALESCE(units, 0) + COALESCE($2::numeric, 0)
+     WHERE id = $3`,
+    [amount, unitsBought, mfHoldingsId]
+  );
+  await recomputeHoldingsCurrentValue(mfUniverseId, client);
+}
+
+export async function createOngoingSip(
+  mfHoldingsId: number,
+  monthlyAmount: number,
+  startDate: string
+): Promise<number> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query<{ id: number }>(
+      `INSERT INTO ongoing_sips (mf_holdings_id, monthly_amount, start_date) VALUES ($1, $2, $3) RETURNING id`,
+      [mfHoldingsId, monthlyAmount, startDate]
+    );
+    const ongoingSipId = rows[0].id;
+    await applyInstallment(client, ongoingSipId, mfHoldingsId, startDate, monthlyAmount);
+    await client.query("COMMIT");
+    return ongoingSipId;
+  } catch (err) {
+    await client.query("ROLLBACK");
+    if ((err as { code?: string }).code === "23503") {
+      throw new Error(`No holding with id ${mfHoldingsId}`);
+    }
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+
+export async function recordSipInstallment(ongoingSipId: number, paymentDate: string): Promise<void> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rows } = await client.query<{ mf_holdings_id: number; monthly_amount: string }>(
+      `SELECT mf_holdings_id, monthly_amount FROM ongoing_sips WHERE id = $1`,
+      [ongoingSipId]
+    );
+    if (rows.length === 0) throw new Error(`No ongoing SIP with id ${ongoingSipId}`);
+    await applyInstallment(client, ongoingSipId, rows[0].mf_holdings_id, paymentDate, Number(rows[0].monthly_amount));
+    await client.query("COMMIT");
+  } catch (err) {
+    await client.query("ROLLBACK");
+    throw err;
+  } finally {
+    client.release();
+  }
 }
