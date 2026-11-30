@@ -40,11 +40,31 @@ function sortFundsForDisplay(funds: MfUniverseFund[]): MfUniverseFund[] {
   });
 }
 
-// null (no NAV within tolerance of the 3yr lookback point) sorts last
-// in a descending ranking, not first -- same "named gap, not silently
-// forced to the top" treatment used everywhere else for a null return.
-function returnSortValue(fund: MfUniverseFund): number {
-  return fund.return_3y_pct !== null ? Number(fund.return_3y_pct) : -Infinity;
+// The 4 periods a user can rank by -- 1mo is deliberately excluded (too
+// noisy/short a window to shortlist a fund by), even though it's still
+// shown as its own column in the table.
+type AnalysisPeriod = "6m" | "1y" | "3y" | "5y";
+const ANALYSIS_PERIOD_FIELD: Record<AnalysisPeriod, "return_6m_pct" | "return_1y_pct" | "return_3y_pct" | "return_5y_pct"> = {
+  "6m": "return_6m_pct",
+  "1y": "return_1y_pct",
+  "3y": "return_3y_pct",
+  "5y": "return_5y_pct",
+};
+const ANALYSIS_PERIOD_LABELS: Record<AnalysisPeriod, string> = {
+  "6m": "6mo",
+  "1y": "1yr",
+  "3y": "3yr",
+  "5y": "5yr",
+};
+const ANALYSIS_PERIOD_OPTIONS: AnalysisPeriod[] = ["6m", "1y", "3y", "5y"];
+
+// null (no NAV within tolerance of that period's lookback point) sorts
+// last in a descending ranking, not first -- same "named gap, not
+// silently forced to the top" treatment used everywhere else for a
+// null return.
+function returnSortValue(fund: MfUniverseFund, period: AnalysisPeriod): number {
+  const raw = fund[ANALYSIS_PERIOD_FIELD[period]];
+  return raw !== null ? Number(raw) : -Infinity;
 }
 
 type DisplayGroup = {
@@ -54,17 +74,24 @@ type DisplayGroup = {
 };
 
 /** When a category is "analyzed" (its header's Analyze button was
- *  clicked), its rows re-sort by 3yr CAGR instead of the default
- *  benchmark-first/alphabetical order. Equity further splits into
- *  sub_category peer groups -- a flat cross-category ranking would just
- *  be "every equity fund, then everything else" (equity structurally
- *  out-returns debt), which doesn't help shortlist *within* a specific
- *  style of fund -- ordered by that peer group's own best return first,
- *  so the strongest peer group surfaces before a weaker one. Fixed
- *  income and hybrid get one flat ranked list each instead: their
- *  sub-categories don't carry the same "genuinely different investing
- *  style" distinction that cap_size/sub_category does for equity. */
-function buildDisplayGroups(funds: MfUniverseFund[], analyzedCategories: Set<MfCategory>): DisplayGroup[] {
+ *  clicked), its rows re-sort by the globally-selected period (one
+ *  period active at a time across the whole table, not a separate
+ *  choice per category -- see the highlighted column in the header)
+ *  instead of the default benchmark-first/alphabetical order. Equity
+ *  further splits into sub_category peer groups -- a flat cross-
+ *  category ranking would just be "every equity fund, then everything
+ *  else" (equity structurally out-returns debt), which doesn't help
+ *  shortlist *within* a specific style of fund -- ordered by that peer
+ *  group's own best return first, so the strongest peer group surfaces
+ *  before a weaker one. Fixed income and hybrid get one flat ranked
+ *  list each instead: their sub-categories don't carry the same
+ *  "genuinely different investing style" distinction that cap_size/
+ *  sub_category does for equity. */
+function buildDisplayGroups(
+  funds: MfUniverseFund[],
+  analyzedCategories: Set<MfCategory>,
+  period: AnalysisPeriod
+): DisplayGroup[] {
   const groups: DisplayGroup[] = [];
   for (const category of ["equity", "hybrid", "fixed_income"] as MfCategory[]) {
     const categoryFunds = funds.filter((f) => f.category === category);
@@ -84,9 +111,9 @@ function buildDisplayGroups(funds: MfUniverseFund[], analyzedCategories: Set<MfC
       }
       const subGroups = Array.from(bySubCategory.entries()).map(([subCategory, list]) => ({
         subCategory,
-        funds: [...list].sort((a, b) => returnSortValue(b) - returnSortValue(a)),
+        funds: [...list].sort((a, b) => returnSortValue(b, period) - returnSortValue(a, period)),
       }));
-      subGroups.sort((a, b) => returnSortValue(b.funds[0]) - returnSortValue(a.funds[0]));
+      subGroups.sort((a, b) => returnSortValue(b.funds[0], period) - returnSortValue(a.funds[0], period));
       for (const sg of subGroups) {
         groups.push({ category, subCategory: sg.subCategory, funds: sg.funds });
       }
@@ -94,7 +121,7 @@ function buildDisplayGroups(funds: MfUniverseFund[], analyzedCategories: Set<MfC
       groups.push({
         category,
         subCategory: null,
-        funds: [...categoryFunds].sort((a, b) => returnSortValue(b) - returnSortValue(a)),
+        funds: [...categoryFunds].sort((a, b) => returnSortValue(b, period) - returnSortValue(a, period)),
       });
     }
   }
@@ -265,14 +292,20 @@ function emptyFundForm(): MfUniverseFundInput {
   };
 }
 
+// Shared by both the table header and FundRow's cells, so the
+// highlighted column always matches between them.
+const HIGHLIGHTED_COLUMN_CLASS = "bg-amber-50 dark:bg-amber-950/30";
+
 function FundRow({
   fund,
+  analysisPeriod,
   onSave,
   onRemove,
   onBackfill,
   backfilling,
 }: {
   fund: MfUniverseFund;
+  analysisPeriod: AnalysisPeriod;
   onSave: (id: number, input: MfUniverseFundInput) => Promise<void>;
   onRemove: (id: number) => void;
   onBackfill: (id: number) => void;
@@ -324,34 +357,42 @@ function FundRow({
           {fund.cap_size ? MF_CAP_SIZE_LABELS[fund.cap_size] : "—"}
         </td>
         <td
-          className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400"
-          title={returnTooltip("1-month trailing", fund.latest_return_pct)}
+          className={`px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400 ${
+            analysisPeriod === "5y" ? HIGHLIGHTED_COLUMN_CLASS : ""
+          }`}
+          title={returnTooltip("Annualized (CAGR)", fund.return_5y_pct)}
         >
-          {fmtPct(fund.latest_return_pct)}
+          {fmtPct(fund.return_5y_pct)}
         </td>
         <td
-          className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400"
+          className={`px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400 ${
+            analysisPeriod === "3y" ? HIGHLIGHTED_COLUMN_CLASS : ""
+          }`}
+          title={returnTooltip("Annualized (CAGR)", fund.return_3y_pct)}
+        >
+          {fmtPct(fund.return_3y_pct)}
+        </td>
+        <td
+          className={`px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400 ${
+            analysisPeriod === "1y" ? HIGHLIGHTED_COLUMN_CLASS : ""
+          }`}
+          title={returnTooltip(null, fund.return_1y_pct)}
+        >
+          {fmtPct(fund.return_1y_pct)}
+        </td>
+        <td
+          className={`px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400 ${
+            analysisPeriod === "6m" ? HIGHLIGHTED_COLUMN_CLASS : ""
+          }`}
           title={returnTooltip(null, fund.return_6m_pct)}
         >
           {fmtPct(fund.return_6m_pct)}
         </td>
         <td
           className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400"
-          title={returnTooltip(null, fund.return_1y_pct)}
+          title={returnTooltip("1-month trailing", fund.latest_return_pct)}
         >
-          {fmtPct(fund.return_1y_pct)}
-        </td>
-        <td
-          className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400"
-          title={returnTooltip("Annualized (CAGR)", fund.return_3y_pct)}
-        >
-          {fmtPct(fund.return_3y_pct)}
-        </td>
-        <td
-          className="px-3 py-2 text-xs text-zinc-500 dark:text-zinc-400"
-          title={returnTooltip("Annualized (CAGR)", fund.return_5y_pct)}
-        >
-          {fmtPct(fund.return_5y_pct)}
+          {fmtPct(fund.latest_return_pct)}
         </td>
         <td
           className={`px-3 py-2 text-xs ${
@@ -506,6 +547,7 @@ export function MfUniverseSection() {
   const [recomputingAll, setRecomputingAll] = useState(false);
   const [collapsedCategories, setCollapsedCategories] = useState<Set<MfCategory>>(new Set());
   const [analyzedCategories, setAnalyzedCategories] = useState<Set<MfCategory>>(new Set());
+  const [analysisPeriod, setAnalysisPeriod] = useState<AnalysisPeriod>("3y");
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const toggleCategory = (category: MfCategory) => {
@@ -657,7 +699,22 @@ export function MfUniverseSection() {
         title="MF universe"
         description="The curated mutual fund catalog -- Direct-plan only. Add a benchmark fund individually below (Nifty 50 / Midcap 150 / Smallcap 250 / Nifty 500 / etc.), or bulk-upload the rest via CSV."
       >
-        <div className="flex justify-end">
+        <div className="flex items-center justify-end gap-3">
+          <label className="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400">
+            Analyze by
+            <select
+              value={analysisPeriod}
+              onChange={(e) => setAnalysisPeriod(e.target.value as AnalysisPeriod)}
+              title="Which column each category's Analyze button ranks by -- that column is highlighted below."
+              className="rounded-md border border-zinc-300 bg-white px-2 py-1 text-xs text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            >
+              {ANALYSIS_PERIOD_OPTIONS.map((p) => (
+                <option key={p} value={p}>
+                  {ANALYSIS_PERIOD_LABELS[p]}
+                </option>
+              ))}
+            </select>
+          </label>
           <button
             type="button"
             disabled={recomputingAll}
@@ -687,24 +744,40 @@ export function MfUniverseSection() {
                   Cap size
                 </th>
                 <th
-                  className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400"
-                  title="1-month trailing"
+                  className={`px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400 ${
+                    analysisPeriod === "5y" ? HIGHLIGHTED_COLUMN_CLASS : ""
+                  }`}
+                  title="Annualized (CAGR)"
                 >
-                  1mo
+                  5yr
                 </th>
-                <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">6mo</th>
-                <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">1yr</th>
                 <th
-                  className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400"
+                  className={`px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400 ${
+                    analysisPeriod === "3y" ? HIGHLIGHTED_COLUMN_CLASS : ""
+                  }`}
                   title="Annualized (CAGR)"
                 >
                   3yr
                 </th>
                 <th
-                  className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400"
-                  title="Annualized (CAGR)"
+                  className={`px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400 ${
+                    analysisPeriod === "1y" ? HIGHLIGHTED_COLUMN_CLASS : ""
+                  }`}
                 >
-                  5yr
+                  1yr
+                </th>
+                <th
+                  className={`px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400 ${
+                    analysisPeriod === "6m" ? HIGHLIGHTED_COLUMN_CLASS : ""
+                  }`}
+                >
+                  6mo
+                </th>
+                <th
+                  className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400"
+                  title="1-month trailing"
+                >
+                  1mo
                 </th>
                 <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
                   NAV history
@@ -720,7 +793,7 @@ export function MfUniverseSection() {
                   </td>
                 </tr>
               )}
-              {buildDisplayGroups(funds, analyzedCategories).map((group, i, allGroups) => {
+              {buildDisplayGroups(funds, analyzedCategories, analysisPeriod).map((group, i, allGroups) => {
                 const collapsed = collapsedCategories.has(group.category);
                 const isFirstInCategory = i === 0 || allGroups[i - 1].category !== group.category;
                 return (
@@ -749,7 +822,7 @@ export function MfUniverseSection() {
                                   e.stopPropagation();
                                   toggleAnalyzeCategory(group.category);
                                 }}
-                                title="Ranks this category's funds by 3yr CAGR -- equity further split into sub-category peer groups, strongest peer group first."
+                                title={`Ranks this category's funds by ${ANALYSIS_PERIOD_LABELS[analysisPeriod]} return (see "Analyze by" above) -- equity further split into sub-category peer groups, strongest peer group first.`}
                                 className="rounded border border-zinc-400 px-2 py-0.5 text-[10px] font-medium normal-case text-zinc-700 hover:bg-zinc-200 dark:border-zinc-600 dark:text-zinc-300 dark:hover:bg-zinc-800"
                               >
                                 {analyzedCategories.has(group.category) ? "Reset order" : "Analyze"}
@@ -774,6 +847,7 @@ export function MfUniverseSection() {
                         <FundRow
                           key={f.id}
                           fund={f}
+                          analysisPeriod={analysisPeriod}
                           onSave={handleSaveFund}
                           onRemove={handleRemoveFund}
                           onBackfill={handleBackfill}
