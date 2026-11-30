@@ -1243,6 +1243,56 @@ export async function fetchBenchmarkComparison(profileId: number): Promise<Bench
   return res.json();
 }
 
+// --- MF screener -- E1/E2/E3 "New MF Investment" flow ---
+
+export type DurationBandKey = "lt_6m" | "6m_1y" | "1_2y" | "2_4y" | "4_7y" | "gte_7y";
+
+export type DurationBand = {
+  key: DurationBandKey;
+  label: string;
+  months: number;
+};
+
+export async function fetchDurationBands(): Promise<DurationBand[]> {
+  const res = await fetch(`${apiBase()}/api/investment-options/duration-bands`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  const data = (await res.json()) as { bands: DurationBand[] };
+  return data.bands;
+}
+
+export type RiskAppetiteFigures = {
+  duration_months: number;
+  savings_rate_pct: number;
+  best_fd_rate_pct: number | null;
+  benchmark_fund_name: string | null;
+  benchmark_best_window_pct: number | null;
+  benchmark_worst_window_pct: number | null;
+  conservative_gain_lakhs: number | null;
+  aggressive_gain_lakhs: number | null;
+  aggressive_loss_lakhs: number | null;
+  moderate_gain_lakhs: number | null;
+  moderate_loss_lakhs: number | null;
+  base_return_lakhs: number;
+  conservative_worst_value_lakhs: number;
+  moderate_worst_value_lakhs: number | null;
+  aggressive_worst_value_lakhs: number | null;
+};
+
+export async function fetchRiskAppetiteFigures(
+  amountLakhs: number,
+  durationMonths: number
+): Promise<RiskAppetiteFigures> {
+  const res = await fetch(
+    `${apiBase()}/api/investment-options/risk-appetite?amount_lakhs=${amountLakhs}&duration_months=${durationMonths}`,
+    { cache: "no-store" }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(typeof err?.error === "string" ? err.error : `API error ${res.status}`);
+  }
+  return res.json();
+}
+
 /** Triggered only by the "Get a second opinion" button in the chat UI.
  *  Returns the new critique run (its `reply` is the critique text itself,
  *  ready to render as its own card). */

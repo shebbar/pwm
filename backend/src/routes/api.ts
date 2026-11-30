@@ -13,6 +13,7 @@ import {
   analyzePortfolioReturn,
   simulateAllocationShift,
 } from "../portfolio-analysis.js";
+import { calculateRiskAppetiteFigures, DURATION_BANDS } from "../investment-options.js";
 import {
   activateCriticLlmModel,
   activateLlmModel,
@@ -1320,6 +1321,29 @@ apiRouter.get("/investor-profiles/:id/analysis/simulate-allocation", async (req,
     res.json(await simulateAllocationShift(Number(req.params.id), parsed.data.fixed_income_pct));
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to run simulation" });
+  }
+});
+
+// E1/E2/E3 -- "New MF Investment" flow (design_considerations.md).
+apiRouter.get("/investment-options/duration-bands", (_req, res) => {
+  res.json({ bands: DURATION_BANDS });
+});
+
+const riskAppetiteQuerySchema = z.object({
+  amount_lakhs: z.coerce.number().positive(),
+  duration_months: z.coerce.number().int().min(1).max(120),
+});
+
+apiRouter.get("/investment-options/risk-appetite", async (req, res, next) => {
+  const parsed = riskAppetiteQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    res.json(await calculateRiskAppetiteFigures(parsed.data.amount_lakhs, parsed.data.duration_months));
+  } catch (e) {
+    next(e);
   }
 });
 
