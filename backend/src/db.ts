@@ -87,6 +87,7 @@ const MIGRATION_FILES = [
   "021_mf_universe_navs_holdings.sql",
   "022_mf_navs_cascade_delete.sql",
   "023_ongoing_sips.sql",
+  "024_mf_benchmark_weights.sql",
 ];
 
 export async function runMigrations(): Promise<void> {

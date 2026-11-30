@@ -149,7 +149,8 @@ export async function analyzeFundsReturn(profileId: number): Promise<FundReturnS
 
 export type BenchmarkComparisonEntry = {
   fund_name: string;
-  cap_size: string;
+  category: string;
+  cap_size: string | null;
   fund_return_3y_pct: number;
   benchmark_name: string;
   benchmark_return_3y_pct: number;
@@ -160,73 +161,207 @@ export type BenchmarkComparisonResult = {
   beating: BenchmarkComparisonEntry[];
   lagging: BenchmarkComparisonEntry[];
   excluded_count: number;
-  non_equity_excluded_count: number;
 };
 
-/** Equity holdings only -- fixed_income's benchmark (best scraped FD
- *  rate) and hybrid's (a blend of the equity benchmark + that FD rate,
- *  weighted by SEBI-mandated equity allocation) were only ever design
- *  intent, never given a concrete FD-rate-selection or blend-weight
- *  formula in code (see F3's benchmarking notes), so building those two
- *  comparisons now would mean inventing financial logic nobody's
- *  confirmed -- same reasoning as dropping STCG/LTCG. Compares on 3yr
- *  CAGR specifically (not all 5 periods): the standard horizon for
- *  judging "has this fund beaten its benchmark" rather than noisy
- *  1-month/6-month swings. A holding whose fund or matched benchmark is
- *  missing a 3yr return (new fund, no benchmark curated for that
- *  cap_size yet) is excluded, not guessed. */
+// SEBI debt-fund sub-categories with an explicit Macaulay-duration or
+// maturity band, as a representative midpoint in months -- the tenure
+// matched against fd_universe for a fixed_income fund's benchmark.
+// Categories defined by credit quality/issuer type rather than duration
+// (Corporate Bond, Credit Risk, Banking and PSU, Gilt (general),
+// Dynamic Bond, Floater) have no SEBI-mandated band at all and are
+// deliberately absent here -- a named gap (null), not a guessed tenure.
+//
+// Matched by case-insensitive substring against the real sub_category
+// string, not an exact lookup -- real curated funds use non-canonical
+// variants of the official SEBI names (confirmed against the live
+// catalog, 2026-11-30: "Ultra Short Term Fund" for the official "Ultra
+// Short Duration Fund", "Ultra Short to Short Term Fund" spanning two
+// bands). Order matters: longer/more specific phrases must be checked
+// before the shorter phrases they contain (e.g. "ultra short to short"
+// before "ultra short" and "short term", "medium to long duration"
+// before "medium duration" and "long duration"). The composite "ultra
+// short to short" is matched to Short Duration's band (24mo) -- the
+// longer of the two named bands, read as "can extend out to".
+const DEBT_TENURE_MONTHS_BY_KEYWORD: { keyword: string; months: number }[] = [
+  { keyword: "gilt fund with 10 year constant duration", months: 120 },
+  { keyword: "ultra short to short", months: 24 },
+  { keyword: "medium to long duration", months: 66 },
+  { keyword: "overnight", months: 0.03 },
+  { keyword: "liquid", months: 1.5 },
+  { keyword: "money market", months: 6 },
+  { keyword: "ultra short", months: 4.5 },
+  { keyword: "low duration", months: 9 },
+  { keyword: "medium duration", months: 42 },
+  { keyword: "long duration", months: 120 },
+  { keyword: "short duration", months: 24 },
+  { keyword: "short term", months: 24 },
+];
+
+function debtTenureMonthsForSubCategory(subCategory: string): number | null {
+  const normalized = subCategory.toLowerCase();
+  const match = DEBT_TENURE_MONTHS_BY_KEYWORD.find(({ keyword }) => normalized.includes(keyword));
+  return match ? match.months : null;
+}
+
+/** Highest fd_universe rate whose tenure range actually contains the
+ *  target day count; if no row's range contains it (a real gap in the
+ *  curated rate schedule -- normal, not a data-quality problem the way
+ *  a NAV gap would be), falls back to the single closest bucket by
+ *  distance rather than giving up -- an approximate tenure match is
+ *  still a meaningful comparison, unlike a stale NAV. */
+async function bestFdRateForTenureMonths(months: number): Promise<number | null> {
+  const targetDays = Math.floor(months * (365 / 12));
+  const { rows: containing } = await pool.query<{ rate_pct: string }>(
+    `SELECT rate_pct FROM fd_universe WHERE tenure_start_days <= $1 AND tenure_end_days >= $1 ORDER BY rate_pct DESC LIMIT 1`,
+    [targetDays]
+  );
+  if (containing.length > 0) return Number(containing[0].rate_pct);
+
+  const { rows: nearest } = await pool.query<{ rate_pct: string }>(
+    `SELECT rate_pct, LEAST(ABS(tenure_start_days - $1), ABS(tenure_end_days - $1)) AS distance
+     FROM fd_universe
+     ORDER BY distance ASC, rate_pct DESC
+     LIMIT 1`,
+    [targetDays]
+  );
+  return nearest.length > 0 ? Number(nearest[0].rate_pct) : null;
+}
+
+// Hybrid's FD leg always uses a 60-month tenure regardless of
+// sub_category (settled 2026-11-30) -- unlike fixed_income, where the
+// tenure varies by sub_category, hybrid funds generally run a longer-
+// duration debt sleeve and a single reference tenure is simpler and
+// defensible enough not to need per-sub_category variation.
+const HYBRID_DEBT_TENURE_MONTHS = 60;
+
+/** mf_universe_id override (for funds whose real equity/debt split is
+ *  known and differs meaningfully from the category default -- Balanced
+ *  Advantage/Dynamic Asset Allocation funds, whose whole premise is
+ *  shifting that split with market valuation) takes precedence over the
+ *  sub_category default. Null if neither an override nor a default row
+ *  exists for this sub_category -- a named gap, not a guess. */
+async function hybridWeightsForHolding(
+  mfUniverseId: number,
+  subCategory: string
+): Promise<{ equityWeight: number; debtWeight: number } | null> {
+  const { rows } = await pool.query<{ equity_weight: string; debt_weight: string }>(
+    `SELECT equity_weight, debt_weight FROM mf_benchmark_weights
+     WHERE sub_category = $1 AND (mf_universe_id = $2 OR mf_universe_id IS NULL)
+     ORDER BY mf_universe_id IS NULL ASC
+     LIMIT 1`,
+    [subCategory, mfUniverseId]
+  );
+  if (rows.length === 0) return null;
+  return { equityWeight: Number(rows[0].equity_weight), debtWeight: Number(rows[0].debt_weight) };
+}
+
+/** Compares every holding's 3yr CAGR against a category-appropriate
+ *  benchmark: equity against the matched cap_size index fund (unchanged
+ *  from before); fixed_income against the top FD rate for a tenure
+ *  derived from sub_category; hybrid against a blend of the Nifty 500
+ *  benchmark return and the 60-month FD rate, weighted per
+ *  hybridWeightsForHolding. 3yr CAGR specifically (not all 5 periods):
+ *  the standard horizon for judging "has this fund beaten its
+ *  benchmark" rather than noisy 1-month/6-month swings. A holding
+ *  excluded from comparison (missing 3yr return, no tenure/weight
+ *  derivable, no matching equity benchmark curated for that cap_size)
+ *  is counted, not guessed. */
 export async function analyzeBenchmarkComparison(profileId: number): Promise<BenchmarkComparisonResult> {
   const { rows } = await pool.query<{
+    mf_universe_id: number;
     fund_name: string;
     cap_size: string | null;
+    sub_category: string;
     return_3y_pct: string | null;
     category: string;
   }>(
-    `SELECT u.name AS fund_name, u.cap_size, u.return_3y_pct, u.category
+    `SELECT u.id AS mf_universe_id, u.name AS fund_name, u.cap_size, u.sub_category, u.return_3y_pct, u.category
      FROM mf_holdings h
      JOIN mf_universe u ON u.id = h.mf_universe_id
      WHERE h.investor_profile_id = $1`,
     [profileId]
   );
 
-  const equityRows = rows.filter((r) => r.category === "equity");
-  const non_equity_excluded_count = rows.length - equityRows.length;
-
-  const { rows: benchmarkRows } = await pool.query<{
+  const { rows: equityBenchmarkRows } = await pool.query<{
     cap_size: string;
     name: string;
     return_3y_pct: string | null;
   }>(`SELECT cap_size, name, return_3y_pct FROM mf_universe WHERE is_benchmark = true AND category = 'equity'`);
-  const benchmarkByCapSize = new Map(benchmarkRows.map((b) => [b.cap_size, b]));
+  const equityBenchmarkByCapSize = new Map(equityBenchmarkRows.map((b) => [b.cap_size, b]));
+  const nifty500 = equityBenchmarkRows.find((b) => b.cap_size === "diversified") ?? null;
 
   const beating: BenchmarkComparisonEntry[] = [];
   const lagging: BenchmarkComparisonEntry[] = [];
   let excluded_count = 0;
 
-  for (const row of equityRows) {
-    const benchmark = row.cap_size ? benchmarkByCapSize.get(row.cap_size) : undefined;
-    if (!benchmark || row.return_3y_pct === null || benchmark.return_3y_pct === null) {
+  const record = (
+    row: (typeof rows)[number],
+    benchmarkName: string,
+    benchmarkReturn3yPct: number | null
+  ) => {
+    if (row.return_3y_pct === null || benchmarkReturn3yPct === null) {
       excluded_count++;
-      continue;
+      return;
     }
     const fund_return_3y_pct = Number(row.return_3y_pct);
-    const benchmark_return_3y_pct = Number(benchmark.return_3y_pct);
     const entry: BenchmarkComparisonEntry = {
       fund_name: row.fund_name,
-      cap_size: row.cap_size!,
+      category: row.category,
+      cap_size: row.cap_size,
       fund_return_3y_pct,
-      benchmark_name: benchmark.name,
-      benchmark_return_3y_pct,
-      delta_pct: Number((fund_return_3y_pct - benchmark_return_3y_pct).toFixed(2)),
+      benchmark_name: benchmarkName,
+      benchmark_return_3y_pct: Number(benchmarkReturn3yPct.toFixed(2)),
+      delta_pct: Number((fund_return_3y_pct - benchmarkReturn3yPct).toFixed(2)),
     };
     if (entry.delta_pct >= 0) beating.push(entry);
     else lagging.push(entry);
+  };
+
+  for (const row of rows) {
+    if (row.category === "equity") {
+      const benchmark = row.cap_size ? equityBenchmarkByCapSize.get(row.cap_size) : undefined;
+      if (!benchmark) {
+        excluded_count++;
+        continue;
+      }
+      record(row, benchmark.name, benchmark.return_3y_pct !== null ? Number(benchmark.return_3y_pct) : null);
+      continue;
+    }
+
+    if (row.category === "fixed_income") {
+      const tenureMonths = debtTenureMonthsForSubCategory(row.sub_category);
+      if (tenureMonths === null) {
+        excluded_count++;
+        continue;
+      }
+      const fdRate = await bestFdRateForTenureMonths(tenureMonths);
+      record(row, `Top FD rate (${tenureMonths}mo)`, fdRate);
+      continue;
+    }
+
+    // hybrid
+    const weights = await hybridWeightsForHolding(row.mf_universe_id, row.sub_category);
+    if (!weights || !nifty500 || nifty500.return_3y_pct === null) {
+      excluded_count++;
+      continue;
+    }
+    const fdRate = await bestFdRateForTenureMonths(HYBRID_DEBT_TENURE_MONTHS);
+    if (fdRate === null) {
+      excluded_count++;
+      continue;
+    }
+    const blended = weights.equityWeight * Number(nifty500.return_3y_pct) + weights.debtWeight * fdRate;
+    record(
+      row,
+      `Blended: ${(weights.equityWeight * 100).toFixed(0)}% Nifty 500 + ${(weights.debtWeight * 100).toFixed(0)}% FD (${HYBRID_DEBT_TENURE_MONTHS}mo)`,
+      blended
+    );
   }
 
   beating.sort((a, b) => b.delta_pct - a.delta_pct);
   lagging.sort((a, b) => a.delta_pct - b.delta_pct);
 
-  return { beating, lagging, excluded_count, non_equity_excluded_count };
+  return { beating, lagging, excluded_count };
 }
 
 export type AssetComposition = {
