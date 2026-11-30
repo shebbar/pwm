@@ -72,15 +72,39 @@ export async function fetchHistoricalNavs(schemeCode: string): Promise<FetchedNa
   }
 
   navs.sort((a, b) => a.navDate.localeCompare(b.navDate));
-  for (let i = 1; i < navs.length; i++) {
-    const change = Math.abs(navs[i].nav - navs[i - 1].nav) / navs[i - 1].nav;
-    if (change > MAX_PLAUSIBLE_DAY_OVER_DAY_CHANGE) {
-      throw new MfBackfillError(
-        `Scheme ${schemeCode}: NAV jumped ${(change * 100).toFixed(0)}% between ${navs[i - 1].navDate} ` +
-          `(${navs[i - 1].nav}) and ${navs[i].navDate} (${navs[i].nav}) -- likely a parse error, not real fund behavior.`
-      );
+
+  // A single corrupted row on mfapi.in's side (confirmed against scheme
+  // 120821: one isolated 49.66 sitting in a smooth 27.37-27.44 run,
+  // 23-Sep-2014 between 22-Sep's 27.4009 and 24-Sep's 27.4115) has the
+  // same shape every time: one big jump immediately followed by a jump
+  // back close to where it started. A genuine one-time step change
+  // (a real split/face-value event) instead PERSISTS afterward -- the
+  // level doesn't revert. So a jump only gets dropped as bad data when
+  // the very next row reverts back near the last good value; otherwise
+  // it's treated as the real (if surprising) fund behavior it might be,
+  // same fail-loud fallback as before.
+  const cleaned: FetchedNav[] = [];
+  for (let i = 0; i < navs.length; i++) {
+    const prev = cleaned[cleaned.length - 1];
+    if (!prev) {
+      cleaned.push(navs[i]);
+      continue;
     }
+    const change = Math.abs(navs[i].nav - prev.nav) / prev.nav;
+    if (change <= MAX_PLAUSIBLE_DAY_OVER_DAY_CHANGE) {
+      cleaned.push(navs[i]);
+      continue;
+    }
+    const next = navs[i + 1];
+    const revertsAfter = next && Math.abs(next.nav - prev.nav) / prev.nav <= MAX_PLAUSIBLE_DAY_OVER_DAY_CHANGE;
+    if (revertsAfter) {
+      continue; // drop navs[i] -- an isolated bad row, not a real fund move
+    }
+    throw new MfBackfillError(
+      `Scheme ${schemeCode}: NAV jumped ${(change * 100).toFixed(0)}% between ${prev.navDate} ` +
+        `(${prev.nav}) and ${navs[i].navDate} (${navs[i].nav}) -- likely a parse error, not real fund behavior.`
+    );
   }
 
-  return navs;
+  return cleaned;
 }
