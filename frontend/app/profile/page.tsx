@@ -1,5 +1,6 @@
 import { InvestorProfilesSection } from "./InvestorProfilesSection";
 import { MfHoldingsSection } from "./MfHoldingsSection";
+import { OngoingSipsSection } from "./OngoingSipsSection";
 
 export default function ProfilePage() {
   return (
@@ -12,6 +13,7 @@ export default function ProfilePage() {
       <div className="mt-8 space-y-8">
         <InvestorProfilesSection />
         <MfHoldingsSection />
+        <OngoingSipsSection />
       </div>
     </main>
   );

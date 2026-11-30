@@ -899,10 +899,10 @@ export type MfUniverseFundInput = {
  *  back as a flatten()'d object ({formErrors, fieldErrors}), not a plain
  *  string -- the generic `typeof err?.error === "string"` check used
  *  elsewhere in this file would silently swallow those into a useless
- *  "failed (400)" message. Used by the mf-universe and mf-holdings client
- *  functions specifically, since this file's other entities' add/update
- *  errors are already plain strings thrown from data.ts, not zod
- *  .flatten() shapes. */
+ *  "failed (400)" message. Used by the mf-universe, mf-holdings, and
+ *  ongoing_sips client functions specifically, since this file's other
+ *  entities' add/update errors are already plain strings thrown from
+ *  data.ts, not zod .flatten() shapes. */
 function extractMfUniverseErrorMessage(err: unknown, fallback: string): string {
   const e = (err as { error?: unknown } | undefined)?.error;
   if (typeof e === "string") return e;
@@ -1109,6 +1109,63 @@ export async function bulkUploadMfHoldings(
   }
   const data = (await res.json()) as { count: number };
   return data.count;
+}
+
+// --- MF screener -- F5.2 ongoing_sips (migration 023) ---
+
+export type OngoingSip = {
+  id: number;
+  mf_holdings_id: number;
+  fund_name: string;
+  is_direct: boolean;
+  monthly_amount: string;
+  start_date: string;
+  is_active: boolean;
+  created_at: string;
+  total_sip_so_far: string;
+  next_due_date: string;
+};
+
+export async function fetchOngoingSipsForProfile(profileId: number): Promise<OngoingSip[]> {
+  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/ongoing-sips`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  const data = (await res.json()) as { sips: OngoingSip[] };
+  return data.sips;
+}
+
+/** Creates the plan and immediately records its first installment
+ *  (same backend call as every later month -- see applyInstallment,
+ *  data.ts) -- monthlyAmount is Rs Lakhs, matching mf_holdings.
+ *  invested_value, since each installment adds directly onto it. */
+export async function createOngoingSip(
+  profileId: number,
+  mfHoldingsId: number,
+  monthlyAmount: number,
+  startDate: string
+): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/ongoing-sips`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mf_holdings_id: mfHoldingsId, monthly_amount: monthlyAmount, start_date: startDate }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractMfUniverseErrorMessage(err, `Create SIP failed (${res.status})`));
+  }
+}
+
+export async function recordSipInstallment(ongoingSipId: number, paymentDate: string): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/ongoing-sips/${ongoingSipId}/installments`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ payment_date: paymentDate }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractMfUniverseErrorMessage(err, `Record installment failed (${res.status})`));
+  }
 }
 
 /** Triggered only by the "Get a second opinion" button in the chat UI.
