@@ -4,10 +4,12 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import {
   fetchDurationBands,
+  fetchFdComparison,
   fetchInvestorProfiles,
   fetchRiskAppetiteFigures,
   type DurationBand,
   type DurationBandKey,
+  type FdComparisonResult,
   type InvestorProfile,
   type RiskAppetiteFigures,
 } from "@/lib/api";
@@ -33,7 +35,7 @@ const NOT_SURE_PROMPTS: { text: string; targetKey: DurationBandKey }[] = [
   },
   {
     text: "It's just sitting as extra savings and I'd like to earn more on it.",
-    targetKey: "gte_7y",
+    targetKey: "gte_5y",
   },
 ];
 
@@ -106,6 +108,64 @@ function principalNote(worstValueLakhs: number | null, amountLakhs: number): str
   return "This benchmark's worst historical window for this duration was still a net gain, not a loss -- reflects its limited (~7yr) track record, not a guarantee against loss.";
 }
 
+// E5: FD is only in scope when the chosen risk appetite actually involves
+// an FD leg -- conservative is 100% FD, moderate blends FD with equity,
+// aggressive (E3's "aggressive == equity" assumption) has none.
+function fdInScope(riskAppetiteKey: RiskAppetiteKey | ""): boolean {
+  return riskAppetiteKey === "conservative" || riskAppetiteKey === "moderate";
+}
+
+function FdComparisonTable({ comparison }: { comparison: FdComparisonResult }) {
+  if (comparison.rows.length === 0) {
+    return (
+      <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">
+        No FD rate data on file yet for any bank.
+      </p>
+    );
+  }
+  const durationLabels = comparison.rows[0].amounts.map((a) => a.label);
+  return (
+    <div className="mt-2 overflow-x-auto">
+      <table className="min-w-full text-left text-xs">
+        <thead>
+          <tr className="border-b border-zinc-200 dark:border-zinc-800">
+            <th className="py-1.5 pr-3 font-medium text-zinc-500">Bank</th>
+            {durationLabels.map((label) => (
+              <th key={label} className="py-1.5 pr-3 font-medium text-zinc-500">
+                {label}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {comparison.rows.map((row) => (
+            <tr key={row.bank_id} className="border-b border-zinc-100 dark:border-zinc-900">
+              <td className="py-1.5 pr-3 font-medium text-zinc-800 dark:text-zinc-200">
+                {row.bank_name}
+                {row.is_preferred && (
+                  <span className="ml-1.5 rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
+                    preferred
+                  </span>
+                )}
+                {row.is_mine && !row.is_preferred && (
+                  <span className="ml-1.5 rounded-full bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 dark:bg-zinc-900 dark:text-zinc-400">
+                    yours
+                  </span>
+                )}
+              </td>
+              {row.amounts.map((a) => (
+                <td key={a.months} className="py-1.5 pr-3 tabular-nums text-zinc-700 dark:text-zinc-300">
+                  {a.amount_lakhs !== null ? `₹${formatLakhs(a.amount_lakhs)}L` : "—"}
+                </td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 export default function NewMfInvestmentPanel() {
   const [profiles, setProfiles] = useState<InvestorProfile[]>([]);
   const [bands, setBands] = useState<DurationBand[]>([]);
@@ -117,9 +177,12 @@ export default function NewMfInvestmentPanel() {
   const [durationKey, setDurationKey] = useState<DurationBandKey | "">("");
   const [notSureOpen, setNotSureOpen] = useState(false);
   const [riskAppetiteKey, setRiskAppetiteKey] = useState<RiskAppetiteKey | "">("");
+  const [fdConvenienceKey, setFdConvenienceKey] = useState<"own_only" | "open_to_explore" | "">("");
 
   const [figures, setFigures] = useState<RiskAppetiteFigures | null>(null);
   const [figuresLoading, setFiguresLoading] = useState(false);
+  const [fdComparison, setFdComparison] = useState<FdComparisonResult | null>(null);
+  const [fdComparisonLoading, setFdComparisonLoading] = useState(false);
 
   useEffect(() => {
     Promise.all([fetchInvestorProfiles(), fetchDurationBands()])
@@ -159,15 +222,51 @@ export default function NewMfInvestmentPanel() {
     };
   }, [amountValid, amountLakhs, durationKey, bands]);
 
+  useEffect(() => {
+    const band = bands.find((b) => b.key === durationKey);
+    if (profileId === "" || !amountValid || !band || !fdInScope(riskAppetiteKey)) return;
+    const months = band.months;
+    const id = profileId;
+    let cancelled = false;
+    async function run() {
+      setFdComparisonLoading(true);
+      setError(null);
+      try {
+        const c = await fetchFdComparison(id, amountLakhs, months);
+        if (!cancelled) setFdComparison(c);
+      } catch (e) {
+        if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load FD comparison");
+      } finally {
+        if (!cancelled) setFdComparisonLoading(false);
+      }
+    }
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [profileId, amountValid, amountLakhs, durationKey, bands, riskAppetiteKey]);
+
   function pickDuration(key: DurationBandKey) {
     setDurationKey(key);
     setNotSureOpen(false);
     setRiskAppetiteKey("");
+    setFdConvenienceKey("");
   }
 
   function handleAmountChange(value: string) {
     setAmountInput(value);
     setRiskAppetiteKey("");
+    setFdConvenienceKey("");
+  }
+
+  function pickRisk(key: RiskAppetiteKey) {
+    setRiskAppetiteKey(key);
+    setFdConvenienceKey("");
+  }
+
+  function handleProfileChange(value: number | "") {
+    setProfileId(value);
+    setFdConvenienceKey("");
   }
 
   return (
@@ -202,7 +301,7 @@ export default function NewMfInvestmentPanel() {
               </span>
               <select
                 value={profileId}
-                onChange={(e) => setProfileId(e.target.value ? Number(e.target.value) : "")}
+                onChange={(e) => handleProfileChange(e.target.value ? Number(e.target.value) : "")}
                 className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
               >
                 <option value="">Select a profile…</option>
@@ -313,7 +412,7 @@ export default function NewMfInvestmentPanel() {
                   label="Conservative"
                   selected={riskAppetiteKey === "conservative"}
                   disabled={figures.conservative_gain_lakhs === null}
-                  onClick={() => setRiskAppetiteKey("conservative")}
+                  onClick={() => pickRisk("conservative")}
                   text={
                     figures.conservative_gain_lakhs !== null
                       ? `I'm fine with earning an additional Rs ${formatLakhs(
@@ -327,7 +426,7 @@ export default function NewMfInvestmentPanel() {
                   label="Moderate"
                   selected={riskAppetiteKey === "moderate"}
                   disabled={figures.moderate_gain_lakhs === null || figures.moderate_worst_value_lakhs === null}
-                  onClick={() => setRiskAppetiteKey("moderate")}
+                  onClick={() => pickRisk("moderate")}
                   text={
                     figures.moderate_gain_lakhs !== null && figures.moderate_worst_value_lakhs !== null
                       ? `Need an additional Rs ${formatLakhs(
@@ -343,7 +442,7 @@ export default function NewMfInvestmentPanel() {
                   label="Aggressive"
                   selected={riskAppetiteKey === "aggressive"}
                   disabled={figures.aggressive_gain_lakhs === null || figures.aggressive_worst_value_lakhs === null}
-                  onClick={() => setRiskAppetiteKey("aggressive")}
+                  onClick={() => pickRisk("aggressive")}
                   text={
                     figures.aggressive_gain_lakhs !== null && figures.aggressive_worst_value_lakhs !== null
                       ? `Need much more -- at least Rs ${formatLakhs(
@@ -365,6 +464,90 @@ export default function NewMfInvestmentPanel() {
             </div>
           )}
 
+          {riskAppetiteKey !== "" && !fdInScope(riskAppetiteKey) && (
+            <div className="mt-5 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+              <p className="text-sm text-zinc-700 dark:text-zinc-300">
+                All set, coming up with a list of investment avenues for you to research.
+              </p>
+            </div>
+          )}
+
+          {riskAppetiteKey !== "" && fdInScope(riskAppetiteKey) && selectedBand && (
+            <div className="mt-5 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+              {fdComparisonLoading ? (
+                <p className="text-sm text-zinc-500 dark:text-zinc-400">Loading FD comparison…</p>
+              ) : fdComparison ? (
+                <>
+                  {!fdComparison.has_my_banks ? (
+                    <p className="text-sm text-zinc-700 dark:text-zinc-300">
+                      You haven&apos;t set a preferred bank yet —{" "}
+                      <Link href="/profile" className="underline">
+                        add one on the Profile page
+                      </Link>{" "}
+                      to see how it compares.
+                    </p>
+                  ) : (
+                    (() => {
+                      const preferredRow = fdComparison.rows.find((r) => r.is_preferred);
+                      const fdReturn = preferredRow?.amounts.find((a) => a.months === selectedBand.months)
+                        ?.amount_lakhs;
+                      return (
+                        <p className="text-sm text-zinc-700 dark:text-zinc-300">
+                          {fdReturn != null ? (
+                            <>
+                              Your bank&apos;s FD gives{" "}
+                              <span className="font-semibold text-zinc-900 dark:text-zinc-50">
+                                ₹{formatLakhs(fdReturn)}L
+                              </span>{" "}
+                              after {selectedBand.label}.{" "}
+                            </>
+                          ) : null}
+                          Other &quot;safe&quot; banks and NBFCs offer higher returns, but choosing a new
+                          firm can be a painful process — new app downloads, registrations and learning
+                          curve, digital KYC, incessant calls from the app&apos;s teams, multi-app tracking
+                          of portfolio and tax statements, and some more. How comfortable are you with
+                          undergoing these?
+                        </p>
+                      );
+                    })()
+                  )}
+                  <div className="mt-3 space-y-2">
+                    <button
+                      type="button"
+                      onClick={() => setFdConvenienceKey("own_only")}
+                      className={`block w-full rounded-lg border p-3 text-left text-sm ${
+                        fdConvenienceKey === "own_only"
+                          ? "border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900"
+                          : "border-zinc-300 text-zinc-800 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-900"
+                      }`}
+                    >
+                      1. I&apos;ll use my bank(s) only
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFdConvenienceKey("open_to_explore")}
+                      className={`block w-full rounded-lg border p-3 text-left text-sm ${
+                        fdConvenienceKey === "open_to_explore"
+                          ? "border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900"
+                          : "border-zinc-300 text-zinc-800 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-900"
+                      }`}
+                    >
+                      2. I&apos;m open to explore other FDs that offer higher rates.
+                    </button>
+                  </div>
+                  <FdComparisonTable comparison={fdComparison} />
+                  {fdConvenienceKey !== "" && (
+                    <p className="mt-3 text-sm text-zinc-700 dark:text-zinc-300">
+                      All set, coming up with a list of investment avenues for you to research.
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p className="text-sm text-zinc-500 dark:text-zinc-400">Not enough data to compare yet.</p>
+              )}
+            </div>
+          )}
+
           {amountValid && selectedBand && (
             <div className="mt-5 border-t border-zinc-200 pt-4 dark:border-zinc-800">
               <p className="text-xs font-medium uppercase tracking-wide text-zinc-500">
@@ -373,7 +556,16 @@ export default function NewMfInvestmentPanel() {
               {figuresLoading ? (
                 <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">Calculating…</p>
               ) : figures ? (
-                <div className="mt-2 grid gap-2 text-sm sm:grid-cols-3">
+                <div className="mt-2 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+                    <p className="text-xs font-medium text-zinc-500">Savings (baseline)</p>
+                    <p className="mt-1 font-semibold text-zinc-900 dark:text-zinc-50">
+                      {formatSigned(Number((figures.base_return_lakhs - amountLakhs).toFixed(2)))}
+                    </p>
+                    <p className="text-xs text-zinc-500">
+                      ending value ₹{formatLakhs(figures.base_return_lakhs)}L at {figures.savings_rate_pct}%
+                    </p>
+                  </div>
                   <div className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
                     <p className="text-xs font-medium text-zinc-500">Conservative (FD)</p>
                     <p className="mt-1 font-semibold text-zinc-900 dark:text-zinc-50">
@@ -384,6 +576,12 @@ export default function NewMfInvestmentPanel() {
                     <p className="text-xs text-zinc-500">
                       gain vs. savings ({figures.savings_rate_pct}%)
                     </p>
+                    <p className="text-xs text-zinc-500">
+                      ending value{" "}
+                      {figures.conservative_value_lakhs !== null
+                        ? `₹${formatLakhs(figures.conservative_value_lakhs)}L`
+                        : "—"}
+                    </p>
                   </div>
                   <div className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
                     <p className="text-xs font-medium text-zinc-500">Moderate</p>
@@ -393,6 +591,16 @@ export default function NewMfInvestmentPanel() {
                       {figures.moderate_loss_lakhs !== null ? formatSigned(figures.moderate_loss_lakhs) : "—"}
                     </p>
                     <p className="text-xs text-zinc-500">gain / loss vs. savings</p>
+                    <p className="text-xs text-zinc-500">
+                      ending value{" "}
+                      {figures.moderate_best_value_lakhs !== null
+                        ? `₹${formatLakhs(figures.moderate_best_value_lakhs)}L`
+                        : "—"}
+                      {" / "}
+                      {figures.moderate_worst_value_lakhs !== null
+                        ? `₹${formatLakhs(figures.moderate_worst_value_lakhs)}L`
+                        : "—"}
+                    </p>
                   </div>
                   <div className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
                     <p className="text-xs font-medium text-zinc-500">
@@ -408,6 +616,16 @@ export default function NewMfInvestmentPanel() {
                         : "—"}
                     </p>
                     <p className="text-xs text-zinc-500">gain / loss vs. savings</p>
+                    <p className="text-xs text-zinc-500">
+                      ending value{" "}
+                      {figures.aggressive_best_value_lakhs !== null
+                        ? `₹${formatLakhs(figures.aggressive_best_value_lakhs)}L`
+                        : "—"}
+                      {" / "}
+                      {figures.aggressive_worst_value_lakhs !== null
+                        ? `₹${formatLakhs(figures.aggressive_worst_value_lakhs)}L`
+                        : "—"}
+                    </p>
                   </div>
                 </div>
               ) : (

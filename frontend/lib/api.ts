@@ -1245,7 +1245,7 @@ export async function fetchBenchmarkComparison(profileId: number): Promise<Bench
 
 // --- MF screener -- E1/E2/E3 "New MF Investment" flow ---
 
-export type DurationBandKey = "lt_6m" | "6m_1y" | "1_2y" | "2_4y" | "4_7y" | "gte_7y";
+export type DurationBandKey = "lt_6m" | "6m_1y" | "1_2y" | "2_5y" | "gte_5y";
 
 export type DurationBand = {
   key: DurationBandKey;
@@ -1276,6 +1276,9 @@ export type RiskAppetiteFigures = {
   conservative_worst_value_lakhs: number;
   moderate_worst_value_lakhs: number | null;
   aggressive_worst_value_lakhs: number | null;
+  conservative_value_lakhs: number | null;
+  moderate_best_value_lakhs: number | null;
+  aggressive_best_value_lakhs: number | null;
 };
 
 export async function fetchRiskAppetiteFigures(
@@ -1284,6 +1287,41 @@ export async function fetchRiskAppetiteFigures(
 ): Promise<RiskAppetiteFigures> {
   const res = await fetch(
     `${apiBase()}/api/investment-options/risk-appetite?amount_lakhs=${amountLakhs}&duration_months=${durationMonths}`,
+    { cache: "no-store" }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(typeof err?.error === "string" ? err.error : `API error ${res.status}`);
+  }
+  return res.json();
+}
+
+export type FdComparisonAmount = {
+  months: number;
+  label: string;
+  amount_lakhs: number | null;
+};
+
+export type FdComparisonRow = {
+  bank_id: number;
+  bank_name: string;
+  is_mine: boolean;
+  is_preferred: boolean;
+  amounts: FdComparisonAmount[];
+};
+
+export type FdComparisonResult = {
+  has_my_banks: boolean;
+  rows: FdComparisonRow[];
+};
+
+export async function fetchFdComparison(
+  profileId: number,
+  amountLakhs: number,
+  durationMonths: number
+): Promise<FdComparisonResult> {
+  const res = await fetch(
+    `${apiBase()}/api/investor-profiles/${profileId}/analysis/fd-comparison?amount_lakhs=${amountLakhs}&duration_months=${durationMonths}`,
     { cache: "no-store" }
   );
   if (!res.ok) {

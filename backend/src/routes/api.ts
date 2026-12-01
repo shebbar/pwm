@@ -13,7 +13,7 @@ import {
   analyzePortfolioReturn,
   simulateAllocationShift,
 } from "../portfolio-analysis.js";
-import { calculateRiskAppetiteFigures, DURATION_BANDS } from "../investment-options.js";
+import { calculateRiskAppetiteFigures, compareFdOptions, DURATION_BANDS } from "../investment-options.js";
 import {
   activateCriticLlmModel,
   activateLlmModel,
@@ -1342,6 +1342,22 @@ apiRouter.get("/investment-options/risk-appetite", async (req, res, next) => {
   }
   try {
     res.json(await calculateRiskAppetiteFigures(parsed.data.amount_lakhs, parsed.data.duration_months));
+  } catch (e) {
+    next(e);
+  }
+});
+
+// E5 -- FD convenience/comparison table.
+apiRouter.get("/investor-profiles/:id/analysis/fd-comparison", async (req, res, next) => {
+  const parsed = riskAppetiteQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    res.json(
+      await compareFdOptions(Number(req.params.id), parsed.data.amount_lakhs, parsed.data.duration_months)
+    );
   } catch (e) {
     next(e);
   }

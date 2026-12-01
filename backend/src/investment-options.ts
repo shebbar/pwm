@@ -1,11 +1,12 @@
 import { pool } from "./db.js";
+import { listBanksForProfile, listFdUniverse, type FdUniverseRow } from "./data.js";
 import { bestFdRateForTenureMonths } from "./portfolio-analysis.js";
 import { simpleInterestGrowthLakhs } from "./projection.js";
 
-// MF screener feature (design_considerations.md, git-ignored) -- E1/E2/E3:
-// profile+amount selection, duration capture, and the conservative/
-// moderate/aggressive gain-loss figures that feed E4 (still Open, UI not
-// built yet -- these are the underlying functions only).
+// MF screener feature (design_considerations.md, git-ignored) -- E1-E5:
+// profile+amount selection, duration capture, the conservative/moderate/
+// aggressive gain-loss figures, the risk-appetite question, and the FD
+// convenience/comparison step.
 
 // Savings-account baseline rate -- hardcoded (decided 2026-11-30, see E3 in
 // design_considerations.md) rather than a configurable setting. Every E3
@@ -13,7 +14,7 @@ import { simpleInterestGrowthLakhs } from "./projection.js";
 // rate, not an absolute return.
 export const SAVINGS_RATE_PCT = 3.0;
 
-export type DurationBandKey = "lt_6m" | "6m_1y" | "1_2y" | "2_4y" | "4_7y" | "gte_7y";
+export type DurationBandKey = "lt_6m" | "6m_1y" | "1_2y" | "2_5y" | "gte_5y";
 
 export type DurationBand = {
   key: DurationBandKey;
@@ -25,7 +26,7 @@ export type DurationBand = {
 // need a single number to run the sliding window / FD-tenure lookup
 // against, not a range. The single source of truth for both the E2 picker
 // (frontend fetches this list rather than hardcoding its own copy) and
-// E3's math. The open-ended "7+ years" band is capped at 84 months (7
+// E3's math. The open-ended "5+ years" band is capped at 84 months (7
 // years) rather than left unbounded -- the longest horizon this app can
 // actually back with real data (NAV history starts ~2013, FD tenure bands
 // don't extend indefinitely either).
@@ -33,9 +34,8 @@ export const DURATION_BANDS: DurationBand[] = [
   { key: "lt_6m", label: "< 6 months", months: 3 },
   { key: "6m_1y", label: "6 months - 1 year", months: 9 },
   { key: "1_2y", label: "1 - 2 years", months: 18 },
-  { key: "2_4y", label: "2 - 4 years", months: 36 },
-  { key: "4_7y", label: "4 - 7 years", months: 66 },
-  { key: "gte_7y", label: "7+ years", months: 84 },
+  { key: "2_5y", label: "2 - 5 years", months: 42 },
+  { key: "gte_5y", label: "5+ years", months: 84 },
 ];
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -144,6 +144,14 @@ export type RiskAppetiteFigures = {
   conservative_worst_value_lakhs: number;
   moderate_worst_value_lakhs: number | null;
   aggressive_worst_value_lakhs: number | null;
+  // Ending value in the gain scenario (FD's only scenario, for
+  // conservative; the benchmark's best window, for moderate/aggressive) --
+  // pairs with the *_worst_value_lakhs fields above for a full "ending
+  // value: best / worst" picture, same relationship as the existing
+  // gain/loss pairs.
+  conservative_value_lakhs: number | null;
+  moderate_best_value_lakhs: number | null;
+  aggressive_best_value_lakhs: number | null;
 };
 
 /** E3's 5 figures, all relative to the savings-account baseline
@@ -219,6 +227,18 @@ export async function calculateRiskAppetiteFigures(
       ? Number((blend.equityWeight * aggressiveWorstValueLakhs + blend.debtWeight * amountLakhs).toFixed(2))
       : null;
 
+  // Ending value in the gain scenario -- conservative's only scenario
+  // (FD is deterministic at its own rate), the benchmark's best window
+  // for aggressive, same blend as the worst-value fields for moderate.
+  const conservativeValueLakhs =
+    fdRate !== null ? Number(simpleInterestGrowthLakhs(amountLakhs, fdRate, years).toFixed(2)) : null;
+  const aggressiveBestValueLakhs =
+    bestWindowPct !== null ? Number((amountLakhs * (1 + bestWindowPct / 100)).toFixed(2)) : null;
+  const moderateBestValueLakhs =
+    blend && aggressiveBestValueLakhs !== null
+      ? Number((blend.equityWeight * aggressiveBestValueLakhs + blend.debtWeight * amountLakhs).toFixed(2))
+      : null;
+
   return {
     duration_months: durationMonths,
     savings_rate_pct: SAVINGS_RATE_PCT,
@@ -235,5 +255,100 @@ export async function calculateRiskAppetiteFigures(
     conservative_worst_value_lakhs: conservativeWorstValueLakhs,
     moderate_worst_value_lakhs: moderateWorstValueLakhs,
     aggressive_worst_value_lakhs: aggressiveWorstValueLakhs,
+    conservative_value_lakhs: conservativeValueLakhs,
+    moderate_best_value_lakhs: moderateBestValueLakhs,
+    aggressive_best_value_lakhs: aggressiveBestValueLakhs,
   };
+}
+
+export type FdComparisonAmount = {
+  months: number;
+  label: string;
+  amount_lakhs: number | null;
+};
+
+export type FdComparisonRow = {
+  bank_id: number;
+  bank_name: string;
+  is_mine: boolean;
+  // True only for the profile's single preferred bank (F5.1) -- "Your
+  // bank's FD gives Rs X" in E5's question text refers to this one
+  // specifically, not just any bank she's linked. Always false for
+  // "other" (not-mine) rows.
+  is_preferred: boolean;
+  amounts: FdComparisonAmount[];
+};
+
+export type FdComparisonResult = {
+  has_my_banks: boolean;
+  rows: FdComparisonRow[];
+};
+
+// No nearest-tenure fallback here (unlike bestFdRateForTenureMonths) -- a
+// comparison table is more honest showing "no rate on file for this bank
+// at this duration" as a gap (null cell) than silently substituting a
+// nearby bucket's rate for one specific bank.
+function rateForTenure(rows: FdUniverseRow[], months: number): number | null {
+  const targetDays = Math.floor(months * (365 / 12));
+  const containing = rows.filter((r) => r.tenure_start_days <= targetDays && r.tenure_end_days >= targetDays);
+  if (containing.length === 0) return null;
+  return Math.max(...containing.map((r) => Number(r.rate_pct)));
+}
+
+/** E5's comparison table: her own bank(s) (preferred + additional -- the
+ *  F5.1 "already linked, no new KYC needed" set) alongside the top 5 other
+ *  banks she isn't using yet, each shown across all 5 duration bands
+ *  (DURATION_BANDS -- same single source of truth as E2, not a separate
+ *  hardcoded list). "Other" banks are ranked by their rate at
+ *  `rankingDurationMonths` (the duration she actually picked in E2) -- the
+ *  single most relevant number for "is switching worth it for MY
+ *  timeline" -- even though the table itself shows every band for a
+ *  fuller picture. `has_my_banks` is false when the profile has no
+ *  preferred/additional bank set yet (F5.1 not filled in) -- the caller
+ *  shows a prompt to set one rather than silently only showing "other"
+ *  banks. */
+export async function compareFdOptions(
+  profileId: number,
+  amountLakhs: number,
+  rankingDurationMonths: number
+): Promise<FdComparisonResult> {
+  const myBanks = await listBanksForProfile(profileId);
+  const myBankIds = new Set(myBanks.map((b) => b.bank_id));
+
+  const universe = await listFdUniverse();
+  const byBank = new Map<number, { bankName: string; rows: FdUniverseRow[] }>();
+  for (const row of universe) {
+    const entry = byBank.get(row.bank_id);
+    if (entry) entry.rows.push(row);
+    else byBank.set(row.bank_id, { bankName: row.bank_name, rows: [row] });
+  }
+
+  const others = Array.from(byBank.entries())
+    .filter(([bankId]) => !myBankIds.has(bankId))
+    .map(([bankId, info]) => ({
+      bankId,
+      bankName: info.bankName,
+      rankingRate: rateForTenure(info.rows, rankingDurationMonths),
+    }))
+    .filter((b): b is { bankId: number; bankName: string; rankingRate: number } => b.rankingRate !== null)
+    .sort((a, b) => b.rankingRate - a.rankingRate)
+    .slice(0, 5);
+
+  const bankList = [
+    ...myBanks.map((b) => ({ bankId: b.bank_id, bankName: b.bank_name, isMine: true, isPreferred: b.is_preferred })),
+    ...others.map((o) => ({ bankId: o.bankId, bankName: o.bankName, isMine: false, isPreferred: false })),
+  ];
+
+  const rows: FdComparisonRow[] = bankList.map(({ bankId, bankName, isMine, isPreferred }) => {
+    const info = byBank.get(bankId);
+    const amounts: FdComparisonAmount[] = DURATION_BANDS.map((band) => {
+      const rate = info ? rateForTenure(info.rows, band.months) : null;
+      const amount =
+        rate !== null ? Number(simpleInterestGrowthLakhs(amountLakhs, rate, band.months / 12).toFixed(2)) : null;
+      return { months: band.months, label: band.label, amount_lakhs: amount };
+    });
+    return { bank_id: bankId, bank_name: bankName, is_mine: isMine, is_preferred: isPreferred, amounts };
+  });
+
+  return { has_my_banks: myBanks.length > 0, rows };
 }
