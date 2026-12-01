@@ -921,6 +921,22 @@ export async function fetchMfUniverse(): Promise<MfUniverseFund[]> {
   return data.funds;
 }
 
+/** Arbitrary N-month trailing return for one fund -- not one of the 5
+ *  fixed return columns. First real frontend consumer of this endpoint
+ *  (E7 "Compare Trailing Returns"); it previously existed only on the
+ *  backend. */
+export async function fetchMfUniverseCustomReturn(fundId: number, months: number): Promise<number | null> {
+  const res = await fetch(`${apiBase()}/api/mf-universe/${fundId}/custom-return?months=${months}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(typeof err?.error === "string" ? err.error : `API error ${res.status}`);
+  }
+  const data = (await res.json()) as { return_pct: number | null };
+  return data.return_pct;
+}
+
 export async function addMfUniverseFund(input: MfUniverseFundInput): Promise<void> {
   const res = await fetch(`${apiBase()}/api/mf-universe`, {
     method: "POST",

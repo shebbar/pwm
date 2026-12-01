@@ -4,16 +4,25 @@ import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
 import {
   BANK_TYPE_LABELS,
+  fetchBenchmarkComparison,
+  fetchCategoryBreakdown,
+  fetchDirectVsRegular,
   fetchDurationBands,
   fetchFdOptions,
   fetchInvestorProfiles,
+  fetchMfHoldingsForProfile,
   fetchMfInvestmentDraft,
   fetchMfInvestmentDrafts,
   fetchMfUniverse,
+  fetchMfUniverseCustomReturn,
+  fetchPortfolioReturn,
   fetchRiskAppetiteFigures,
   isInsured,
   MF_CATEGORY_LABELS,
   saveMfInvestmentDraft,
+  type BenchmarkComparisonResult,
+  type CategoryBreakdown,
+  type DirectVsRegularSummary,
   type DurationBand,
   type DurationBandKey,
   type FdOptionRow,
@@ -23,6 +32,7 @@ import {
   type MfInvestmentDraft,
   type MfInvestmentDraftListItem,
   type MfUniverseFund,
+  type PortfolioReturnSummary,
   type RiskAppetiteFigures,
 } from "@/lib/api";
 
@@ -184,14 +194,117 @@ const CATEGORY_LIST_RETURN_COLUMNS: { field: keyof MfUniverseFund; label: string
 // longer-horizon return periods (not just 3yr) so she isn't missing
 // part of the picture, with one shared "reference only" caption rather
 // than repeating it in every column header.
-function MfCategoryFundList({ category, funds }: { category: MfCategory; funds: MfUniverseFund[] }) {
+//
+// E7.1 (select + compare) folded directly into this same table rather
+// than a separate section (2026-12-01, after a full-list "select 5 then
+// click Compare" design felt redundant -- the long list was already
+// overwhelming on its own; a second near-identical list didn't help).
+// "Select funds to compare" turns on a checkbox column over this exact
+// table (max 5) -- the full list stays visible while picking, since she
+// needs to see everyone to choose from. Once at least one fund is
+// checked AND a valid month count is entered, the table narrows down to
+// just the checked rows with an added N-month return column -- the
+// actual "declutter" moment, triggered by entering a duration rather
+// than a separate button. "Clear Selection" resets the pick/duration
+// for another round without leaving selection mode.
+function MfCategoryFundList({
+  category,
+  funds,
+  heldFundIds,
+}: {
+  category: MfCategory;
+  funds: MfUniverseFund[];
+  heldFundIds: Set<number>;
+}) {
   const rows = funds
     .filter((f) => f.category === category && !f.is_benchmark)
     .sort((a, b) => a.name.localeCompare(b.name));
+
+  const [selectMode, setSelectMode] = useState(false);
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [monthsInput, setMonthsInput] = useState("");
+  const [customReturns, setCustomReturns] = useState<Record<number, number | null>>({});
+  const [loadingCustomReturns, setLoadingCustomReturns] = useState(false);
+  const [customReturnsError, setCustomReturnsError] = useState<string | null>(null);
+
+  const months = Number(monthsInput);
+  const monthsValid = monthsInput.trim() !== "" && Number.isInteger(months) && months >= 1 && months <= 60;
+  const collapsed = selectMode && monthsValid && selected.size > 0;
+  const displayRows = collapsed ? rows.filter((f) => selected.has(f.id)) : rows;
+
+  useEffect(() => {
+    let cancelled = false;
+    async function run() {
+      if (!monthsValid || selected.size === 0) {
+        setCustomReturns({});
+        return;
+      }
+      setLoadingCustomReturns(true);
+      setCustomReturnsError(null);
+      try {
+        const pairs = await Promise.all(
+          Array.from(selected).map((id) =>
+            fetchMfUniverseCustomReturn(id, months)
+              .then((r) => [id, r] as const)
+              .catch(() => [id, null] as const)
+          )
+        );
+        if (!cancelled) setCustomReturns(Object.fromEntries(pairs));
+      } catch (e) {
+        if (!cancelled) setCustomReturnsError(e instanceof Error ? e.message : "Failed to load returns");
+      } finally {
+        if (!cancelled) setLoadingCustomReturns(false);
+      }
+    }
+    void run();
+    return () => {
+      cancelled = true;
+    };
+  }, [monthsValid, months, selected]);
+
+  function toggleSelect(fundId: number) {
+    setSelected((prev) => {
+      if (prev.has(fundId)) {
+        const next = new Set(prev);
+        next.delete(fundId);
+        return next;
+      }
+      if (prev.size >= 5) return prev;
+      return new Set(prev).add(fundId);
+    });
+  }
+
+  function handleClearSelection() {
+    setSelected(new Set());
+    setMonthsInput("");
+  }
+
+  function handleToggleSelectMode(e: React.MouseEvent) {
+    e.stopPropagation(); // don't also toggle the <details> open/closed
+    setSelectMode((s) => !s);
+    setSelected(new Set());
+    setMonthsInput("");
+  }
+
   return (
     <details open className="mt-3 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
-      <summary className="cursor-pointer text-sm font-medium text-zinc-800 dark:text-zinc-200">
-        {MF_CATEGORY_LABELS[category]} ({rows.length} fund{rows.length === 1 ? "" : "s"})
+      <summary className="flex cursor-pointer items-center justify-between gap-2 text-sm font-medium text-zinc-800 dark:text-zinc-200">
+        <span>
+          {MF_CATEGORY_LABELS[category]} ({rows.length} fund{rows.length === 1 ? "" : "s"})
+        </span>
+        {rows.length > 0 && (
+          <button
+            type="button"
+            onClick={handleToggleSelectMode}
+            className={`rounded-lg border px-2 py-1 text-[11px] font-medium ${
+              selectMode
+                ? "border-zinc-900 bg-zinc-900 text-white dark:border-zinc-100 dark:bg-zinc-100 dark:text-zinc-900"
+                : "border-zinc-300 text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-900"
+            }`}
+          >
+            {selectMode ? "Exit selection" : "Select funds to compare"}
+          </button>
+        )}
       </summary>
       {rows.length === 0 ? (
         <p className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">
@@ -199,10 +312,41 @@ function MfCategoryFundList({ category, funds }: { category: MfCategory; funds: 
         </p>
       ) : (
         <>
+          {selectMode && (
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <label className="flex items-center gap-1.5 text-xs text-zinc-700 dark:text-zinc-300">
+                Compare returns over
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  value={monthsInput}
+                  onChange={(e) => setMonthsInput(e.target.value)}
+                  placeholder="months"
+                  className="w-16 rounded-lg border border-zinc-300 bg-white px-2 py-1 text-xs text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+                />
+                months
+              </label>
+              <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
+                ({selected.size}/5 selected)
+              </span>
+              <button
+                type="button"
+                onClick={handleClearSelection}
+                className="rounded-lg border border-zinc-300 px-2 py-1 text-[11px] font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-900"
+              >
+                Clear Selection
+              </button>
+            </div>
+          )}
+          {customReturnsError && (
+            <p className="mt-1 text-[11px] text-red-700 dark:text-red-400">{customReturnsError}</p>
+          )}
           <div className="mt-2 overflow-x-auto">
             <table className="min-w-full text-left text-xs">
               <thead>
                 <tr className="border-b border-zinc-200 dark:border-zinc-800">
+                  {selectMode && <th className="py-1.5 pr-2"></th>}
                   <th className="py-1.5 pr-3 font-medium text-zinc-500">Fund</th>
                   <th className="py-1.5 pr-3 font-medium text-zinc-500">Sub-category</th>
                   {CATEGORY_LIST_RETURN_COLUMNS.map((c) => (
@@ -210,20 +354,57 @@ function MfCategoryFundList({ category, funds }: { category: MfCategory; funds: 
                       {c.label}
                     </th>
                   ))}
+                  {collapsed && (
+                    <th className="py-1.5 pr-3 font-medium text-zinc-500">{months}mo</th>
+                  )}
                 </tr>
               </thead>
               <tbody>
-                {rows.map((f) => (
-                  <tr key={f.id} className="border-b border-zinc-100 dark:border-zinc-900">
-                    <td className="py-1.5 pr-3 font-medium text-zinc-800 dark:text-zinc-200">{f.name}</td>
-                    <td className="py-1.5 pr-3 text-zinc-700 dark:text-zinc-300">{f.sub_category}</td>
-                    {CATEGORY_LIST_RETURN_COLUMNS.map((c) => (
-                      <td key={c.field} className="py-1.5 pr-3 tabular-nums text-zinc-700 dark:text-zinc-300">
-                        {f[c.field] !== null ? `${f[c.field]}%` : "—"}
+                {displayRows.map((f) => {
+                  const held = heldFundIds.has(f.id);
+                  return (
+                    <tr
+                      key={f.id}
+                      className={`border-b border-zinc-100 dark:border-zinc-900 ${
+                        held ? "bg-emerald-50 dark:bg-emerald-950/20" : ""
+                      }`}
+                    >
+                      {selectMode && (
+                        <td className="py-1.5 pr-2">
+                          <input
+                            type="checkbox"
+                            checked={selected.has(f.id)}
+                            disabled={!selected.has(f.id) && selected.size >= 5}
+                            onChange={() => toggleSelect(f.id)}
+                          />
+                        </td>
+                      )}
+                      <td className="py-1.5 pr-3 font-medium text-zinc-800 dark:text-zinc-200">
+                        {f.name}
+                        {held && (
+                          <span className="ml-1.5 rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
+                            held
+                          </span>
+                        )}
                       </td>
-                    ))}
-                  </tr>
-                ))}
+                      <td className="py-1.5 pr-3 text-zinc-700 dark:text-zinc-300">{f.sub_category}</td>
+                      {CATEGORY_LIST_RETURN_COLUMNS.map((c) => (
+                        <td key={c.field} className="py-1.5 pr-3 tabular-nums text-zinc-700 dark:text-zinc-300">
+                          {f[c.field] !== null ? `${f[c.field]}%` : "—"}
+                        </td>
+                      ))}
+                      {collapsed && (
+                        <td className="py-1.5 pr-3 tabular-nums text-zinc-700 dark:text-zinc-300">
+                          {loadingCustomReturns
+                            ? "…"
+                            : customReturns[f.id] !== undefined && customReturns[f.id] !== null
+                              ? `${customReturns[f.id]}%`
+                              : "—"}
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -323,6 +504,10 @@ export default function NewMfInvestmentPanel() {
   // banner below (which only knows about whichever profile is already
   // selected).
   const [allDrafts, setAllDrafts] = useState<MfInvestmentDraftListItem[]>([]);
+  // mf_universe ids the selected profile already holds -- E6 highlights
+  // these rows rather than hiding them, so she can see "I already own
+  // this one" without the category list silently excluding it.
+  const [heldFundIds, setHeldFundIds] = useState<Set<number>>(new Set());
   const [loadingStatics, setLoadingStatics] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -351,6 +536,19 @@ export default function NewMfInvestmentPanel() {
   // state: it only needs to be read inside that effect, never render
   // anything itself.
   const resumedViaListRef = useRef<number | null>(null);
+
+  // E7.2: "Analyse my Portfolio" -- reuses the same 4 analysis endpoints
+  // already built for the Profile page's MfHoldingsSection, just a more
+  // condensed summary here (full per-fund breakdown stays on that page,
+  // linked rather than duplicated).
+  const [portfolioAnalysis, setPortfolioAnalysis] = useState<{
+    portfolioReturn: PortfolioReturnSummary;
+    categoryBreakdown: CategoryBreakdown;
+    directVsRegular: DirectVsRegularSummary;
+    benchmarkComparison: BenchmarkComparisonResult;
+  } | null>(null);
+  const [analyzingPortfolio, setAnalyzingPortfolio] = useState(false);
+  const [portfolioAnalysisError, setPortfolioAnalysisError] = useState<string | null>(null);
 
   useEffect(() => {
     Promise.all([
@@ -439,6 +637,24 @@ export default function NewMfInvestmentPanel() {
     };
   }, [profileId]);
 
+  // Which funds the selected profile already holds, for E6's "held"
+  // highlight. profileId going back to "" clears it the same way
+  // handleProfileChange clears draft state -- not handled here.
+  useEffect(() => {
+    if (profileId === "") return;
+    let cancelled = false;
+    fetchMfHoldingsForProfile(profileId)
+      .then((holdings) => {
+        if (!cancelled) setHeldFundIds(new Set(holdings.map((h) => h.mf_universe_id)));
+      })
+      .catch(() => {
+        if (!cancelled) setHeldFundIds(new Set());
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [profileId]);
+
   // Auto-save the in-progress state as she fills it in -- debounced so
   // typing the amount doesn't fire a save per keystroke. Best-effort: a
   // failed save just means a later resume won't have the latest state,
@@ -507,10 +723,33 @@ export default function NewMfInvestmentPanel() {
     setFdConvenienceKey("");
     setDraft(null);
     setDraftDismissed(false);
+    setHeldFundIds(new Set());
+    setPortfolioAnalysis(null);
+    setPortfolioAnalysisError(null);
+  }
+
+  async function handleAnalyzePortfolio() {
+    if (profileId === "") return;
+    setAnalyzingPortfolio(true);
+    setPortfolioAnalysisError(null);
+    try {
+      const [portfolioReturn, categoryBreakdown, directVsRegular, benchmarkComparison] = await Promise.all([
+        fetchPortfolioReturn(profileId),
+        fetchCategoryBreakdown(profileId),
+        fetchDirectVsRegular(profileId),
+        fetchBenchmarkComparison(profileId),
+      ]);
+      setPortfolioAnalysis({ portfolioReturn, categoryBreakdown, directVsRegular, benchmarkComparison });
+    } catch (e) {
+      setPortfolioAnalysisError(e instanceof Error ? e.message : "Failed to analyze portfolio");
+    } finally {
+      setAnalyzingPortfolio(false);
+    }
   }
 
   return (
-    <div className="mt-10 rounded-xl border border-zinc-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-950">
+    <>
+      <div className="mt-10 rounded-xl border border-zinc-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-950">
       <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-50">New MF Investment</h2>
       <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-400">
         A guided flow for figuring out where to put a fixed amount you&apos;re ready to invest right
@@ -905,13 +1144,15 @@ export default function NewMfInvestmentPanel() {
                       2. I&apos;m open to explore other FDs that offer higher rates.
                     </button>
                   </div>
-                  <FdOptionsTable
-                    rows={
-                      fdConvenienceKey === "own_only"
-                        ? fdOptions.rows.filter((r) => r.is_mine)
-                        : fdOptions.rows
-                    }
-                  />
+                  {fdConvenienceKey !== "" && (
+                    <FdOptionsTable
+                      rows={
+                        fdConvenienceKey === "own_only"
+                          ? fdOptions.rows.filter((r) => r.is_mine)
+                          : fdOptions.rows
+                      }
+                    />
+                  )}
                 </>
               ) : (
                 <p className="text-sm text-zinc-500 dark:text-zinc-400">Not enough data to compare yet.</p>
@@ -933,7 +1174,7 @@ export default function NewMfInvestmentPanel() {
                       categories? Ask in the chat below.
                     </p>
                     {categories.map((c) => (
-                      <MfCategoryFundList key={c} category={c} funds={mfUniverse} />
+                      <MfCategoryFundList key={c} category={c} funds={mfUniverse} heldFundIds={heldFundIds} />
                     ))}
                   </>
                 );
@@ -943,6 +1184,71 @@ export default function NewMfInvestmentPanel() {
 
         </>
       )}
-    </div>
+      </div>
+
+      {profileId !== "" && (
+        <div className="mt-10 rounded-xl border border-zinc-200 bg-white p-5 shadow-sm dark:border-zinc-800 dark:bg-zinc-950">
+          <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-50">Further Actions</h2>
+
+          <div className="mt-4">
+            <button
+              type="button"
+              disabled={analyzingPortfolio}
+              onClick={() => void handleAnalyzePortfolio()}
+              className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-900"
+            >
+              {analyzingPortfolio ? "Analyzing…" : "Analyse my Portfolio"}
+            </button>
+
+            {portfolioAnalysisError && (
+              <p className="mt-2 text-xs text-red-700 dark:text-red-400">{portfolioAnalysisError}</p>
+            )}
+
+            {portfolioAnalysis && (
+              <div className="mt-3 space-y-2 rounded-lg border border-zinc-200 p-3 text-xs dark:border-zinc-800">
+                <p className="text-zinc-700 dark:text-zinc-300">
+                  Invested ₹{portfolioAnalysis.portfolioReturn.total_invested_value.toFixed(2)}L · Current ₹
+                  {portfolioAnalysis.portfolioReturn.total_current_value.toFixed(2)}L · Absolute return{" "}
+                  {portfolioAnalysis.portfolioReturn.absolute_return_pct !== null
+                    ? `${portfolioAnalysis.portfolioReturn.absolute_return_pct.toFixed(2)}%`
+                    : "—"}{" "}
+                  · Annualized (proxy){" "}
+                  {portfolioAnalysis.portfolioReturn.proxy_annualized_return_pct !== null
+                    ? `${portfolioAnalysis.portfolioReturn.proxy_annualized_return_pct.toFixed(2)}%`
+                    : "—"}
+                </p>
+                <p className="text-zinc-700 dark:text-zinc-300">
+                  Equity ₹{portfolioAnalysis.categoryBreakdown.equity_current_value.toFixed(2)}L (
+                  {portfolioAnalysis.categoryBreakdown.equity_pct ?? "—"}%) · Hybrid ₹
+                  {portfolioAnalysis.categoryBreakdown.hybrid_current_value.toFixed(2)}L (
+                  {portfolioAnalysis.categoryBreakdown.hybrid_pct ?? "—"}%) · Fixed Income ₹
+                  {portfolioAnalysis.categoryBreakdown.fixed_income_current_value.toFixed(2)}L (
+                  {portfolioAnalysis.categoryBreakdown.fixed_income_pct ?? "—"}%)
+                </p>
+                <p className="text-zinc-700 dark:text-zinc-300">
+                  {portfolioAnalysis.directVsRegular.direct_count} of{" "}
+                  {portfolioAnalysis.directVsRegular.total_count} funds in Direct plans.
+                </p>
+                <p className="text-zinc-700 dark:text-zinc-300">
+                  {portfolioAnalysis.benchmarkComparison.beating.length} beating benchmark,{" "}
+                  {portfolioAnalysis.benchmarkComparison.lagging.length} lagging
+                  {portfolioAnalysis.benchmarkComparison.excluded_count > 0 &&
+                    ` (${portfolioAnalysis.benchmarkComparison.excluded_count} excluded)`}
+                  .
+                </p>
+                <p className="text-zinc-500 dark:text-zinc-400">
+                  Have questions about these results? Ask in the chat below. For the full per-fund
+                  breakdown, see{" "}
+                  <Link href="/profile" className="underline">
+                    your Profile page
+                  </Link>
+                  .
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </>
   );
 }
