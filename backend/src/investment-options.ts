@@ -29,20 +29,25 @@ export type DurationBand = {
   tenure_end_days: number | null;
 };
 
-// Representative midpoint (in months) for each band -- E3's calculations
+// Representative duration (in months) for each band -- E3's calculations
 // need a single number to run the sliding window / FD-tenure lookup
 // against, not a range. The single source of truth for both the E2 picker
 // (frontend fetches this list rather than hardcoding its own copy) and
-// E3/E5's math. The open-ended "5+ years" band's midpoint is capped at 84
-// months (7 years) for E3's purposes (the longest horizon this app can
-// actually back with real NAV data) -- its E5 bracket, by contrast, is
-// genuinely open-ended (tenure_end_days: null), since a real bank's FD
-// tenure can run well past 7 years and E5 shouldn't hide those rows.
+// E3/E5's math. Set to each band's OUTER boundary (2026-12-01, changed
+// from the midpoint on request) -- i.e. `months` is just `tenure_end_days`
+// converted to months (182->6, 365->12, 730->24, 1825->60), so "2 - 5
+// years" now models a full 5-year hold, not a 3.5-year midpoint. The
+// open-ended "5+ years" band has no real outer boundary, so its `months`
+// stays capped at 84 (7 years, unchanged) for E3's purposes -- the
+// longest horizon this app can actually back with real NAV data; its E5
+// bracket, by contrast, is genuinely open-ended (tenure_end_days: null),
+// since a real bank's FD tenure can run well past 7 years and E5
+// shouldn't hide those rows.
 export const DURATION_BANDS: DurationBand[] = [
-  { key: "lt_6m", label: "< 6 months", months: 3, tenure_start_days: 0, tenure_end_days: 182 },
-  { key: "6m_1y", label: "6 months - 1 year", months: 9, tenure_start_days: 183, tenure_end_days: 365 },
-  { key: "1_2y", label: "1 - 2 years", months: 18, tenure_start_days: 366, tenure_end_days: 730 },
-  { key: "2_5y", label: "2 - 5 years", months: 42, tenure_start_days: 731, tenure_end_days: 1825 },
+  { key: "lt_6m", label: "< 6 months", months: 6, tenure_start_days: 0, tenure_end_days: 182 },
+  { key: "6m_1y", label: "6 months - 1 year", months: 12, tenure_start_days: 183, tenure_end_days: 365 },
+  { key: "1_2y", label: "1 - 2 years", months: 24, tenure_start_days: 366, tenure_end_days: 730 },
+  { key: "2_5y", label: "2 - 5 years", months: 60, tenure_start_days: 731, tenure_end_days: 1825 },
   { key: "gte_5y", label: "5+ years", months: 84, tenure_start_days: 1826, tenure_end_days: null },
 ];
 

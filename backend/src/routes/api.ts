@@ -47,6 +47,7 @@ import {
   listLlmModels,
   listMfHoldingsForProfile,
   listMfUniverse,
+  listMfInvestmentDrafts,
   listOngoingSipsForProfile,
   listPendingActions,
   loadFlows,
@@ -1365,6 +1366,17 @@ apiRouter.get("/investor-profiles/:id/analysis/fd-comparison", async (req, res, 
     res.json(
       await listFdOptionsForBracket(Number(req.params.id), parsed.data.amount_lakhs, parsed.data.band_key)
     );
+  } catch (e) {
+    next(e);
+  }
+});
+
+// Entry point for "continue a previous draft" before any profile is even
+// selected (e.g. right after an app restart) -- lists every saved draft
+// across every profile, not just one.
+apiRouter.get("/mf-investment-drafts", async (_req, res, next) => {
+  try {
+    res.json({ drafts: await listMfInvestmentDrafts() });
   } catch (e) {
     next(e);
   }

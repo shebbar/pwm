@@ -1882,6 +1882,24 @@ export async function getMfInvestmentDraft(profileId: number): Promise<MfInvestm
   return rows[0] ?? null;
 }
 
+export type MfInvestmentDraftListRow = MfInvestmentDraftRow & { profile_name: string };
+
+/** Every saved draft across every profile, newest first -- the entry
+ *  point for "continue a previous draft" on a fresh page load, before
+ *  she's even picked a profile from the dropdown (getMfInvestmentDraft
+ *  above only answers "does THIS profile have one", which needs a
+ *  profile already selected). */
+export async function listMfInvestmentDrafts(): Promise<MfInvestmentDraftListRow[]> {
+  const { rows } = await pool.query<MfInvestmentDraftListRow>(
+    `SELECT d.investor_profile_id, d.amount_lakhs, d.duration_band_key, d.risk_appetite,
+            d.fd_convenience, d.updated_at, p.name AS profile_name
+     FROM mf_investment_drafts d
+     JOIN investor_profiles p ON p.id = d.investor_profile_id
+     ORDER BY d.updated_at DESC`
+  );
+  return rows;
+}
+
 export type MfInvestmentDraftInput = {
   amount_lakhs: number;
   duration_band_key: string | null;

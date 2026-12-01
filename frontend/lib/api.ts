@@ -1355,6 +1355,18 @@ export async function fetchMfInvestmentDraft(profileId: number): Promise<MfInves
   return data.draft;
 }
 
+// Entry point for "continue a previous draft" before any profile is
+// selected (e.g. right after an app restart) -- every saved draft across
+// every profile, not just one.
+export type MfInvestmentDraftListItem = MfInvestmentDraft & { profile_name: string };
+
+export async function fetchMfInvestmentDrafts(): Promise<MfInvestmentDraftListItem[]> {
+  const res = await fetch(`${apiBase()}/api/mf-investment-drafts`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  const data = (await res.json()) as { drafts: MfInvestmentDraftListItem[] };
+  return data.drafts;
+}
+
 export async function saveMfInvestmentDraft(
   profileId: number,
   draft: {

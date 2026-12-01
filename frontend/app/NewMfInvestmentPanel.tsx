@@ -1,22 +1,28 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   BANK_TYPE_LABELS,
   fetchDurationBands,
   fetchFdOptions,
   fetchInvestorProfiles,
   fetchMfInvestmentDraft,
+  fetchMfInvestmentDrafts,
+  fetchMfUniverse,
   fetchRiskAppetiteFigures,
   isInsured,
+  MF_CATEGORY_LABELS,
   saveMfInvestmentDraft,
   type DurationBand,
   type DurationBandKey,
   type FdOptionRow,
   type FdOptionsResult,
   type InvestorProfile,
+  type MfCategory,
   type MfInvestmentDraft,
+  type MfInvestmentDraftListItem,
+  type MfUniverseFund,
   type RiskAppetiteFigures,
 } from "@/lib/api";
 
@@ -124,6 +130,112 @@ function fdInScope(riskAppetiteKey: RiskAppetiteKey | ""): boolean {
   return riskAppetiteKey === "conservative";
 }
 
+// E6: shown for moderate/aggressive only -- conservative's whole leg is
+// E5's FD table, never an MF list. A type predicate (not a plain
+// boolean) so the "moderate"/"aggressive" narrowing carries into
+// MF_CATEGORY_MAP's lookup below, which has no "conservative" key.
+function mfInScope(riskAppetiteKey: RiskAppetiteKey | ""): riskAppetiteKey is "moderate" | "aggressive" {
+  return riskAppetiteKey === "moderate" || riskAppetiteKey === "aggressive";
+}
+
+// Duration x risk -> qualifying mf_universe categories, per
+// design_considerations.md's E6 table (confirmed 2026-12-01, category-
+// level only, no sub-category narrowing -- both decided explicitly).
+// Category order within each cell matches the doc's own column order
+// (e.g. "H, FI" lists Hybrid before Fixed Income).
+const MF_CATEGORY_MAP: Record<"moderate" | "aggressive", Record<DurationBandKey, MfCategory[]>> = {
+  moderate: {
+    lt_6m: ["fixed_income"],
+    "6m_1y": ["fixed_income"],
+    "1_2y": ["hybrid", "fixed_income"],
+    "2_5y": ["equity", "hybrid"],
+    gte_5y: ["equity"],
+  },
+  aggressive: {
+    lt_6m: ["hybrid"],
+    "6m_1y": ["equity", "hybrid"],
+    "1_2y": ["equity", "hybrid"],
+    "2_5y": ["equity"],
+    gte_5y: ["equity"],
+  },
+};
+
+// 5yr/3yr/1yr/6mo, longest first -- same order already settled on for
+// MfUniverseSection's return columns. 1mo is deliberately excluded here
+// too (same reasoning as that page's selectable "Analyze" periods): too
+// short/noisy a window to inform a shortlist pick.
+const CATEGORY_LIST_RETURN_COLUMNS: { field: keyof MfUniverseFund; label: string }[] = [
+  { field: "return_5y_pct", label: "5yr" },
+  { field: "return_3y_pct", label: "3yr" },
+  { field: "return_1y_pct", label: "1yr" },
+  { field: "return_6m_pct", label: "6mo" },
+];
+
+// Like FD's table, a literal filtered subset of Financial Data Setup ->
+// MF Universe -- same fields (sub_category, cap_size, returns), just
+// scoped to one category and benchmarks excluded (they're reference
+// points, not real investable options). One collapsible block per
+// qualifying category, open by default -- unlike the admin MF Universe
+// page (which defaults every category closed because it shows all three
+// at once), E6 only ever shows 1-2 categories already filtered for her
+// specific situation, so there's no "too much at once" problem to guard
+// against. Sorted alphabetically, not by return -- A.5's no-ranking rule
+// applies here as much as anywhere else in this feature; shows all 4
+// longer-horizon return periods (not just 3yr) so she isn't missing
+// part of the picture, with one shared "reference only" caption rather
+// than repeating it in every column header.
+function MfCategoryFundList({ category, funds }: { category: MfCategory; funds: MfUniverseFund[] }) {
+  const rows = funds
+    .filter((f) => f.category === category && !f.is_benchmark)
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return (
+    <details open className="mt-3 rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+      <summary className="cursor-pointer text-sm font-medium text-zinc-800 dark:text-zinc-200">
+        {MF_CATEGORY_LABELS[category]} ({rows.length} fund{rows.length === 1 ? "" : "s"})
+      </summary>
+      {rows.length === 0 ? (
+        <p className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">
+          No funds curated in this category yet.
+        </p>
+      ) : (
+        <>
+          <div className="mt-2 overflow-x-auto">
+            <table className="min-w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-zinc-200 dark:border-zinc-800">
+                  <th className="py-1.5 pr-3 font-medium text-zinc-500">Fund</th>
+                  <th className="py-1.5 pr-3 font-medium text-zinc-500">Sub-category</th>
+                  {CATEGORY_LIST_RETURN_COLUMNS.map((c) => (
+                    <th key={c.field} className="py-1.5 pr-3 font-medium text-zinc-500">
+                      {c.label}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((f) => (
+                  <tr key={f.id} className="border-b border-zinc-100 dark:border-zinc-900">
+                    <td className="py-1.5 pr-3 font-medium text-zinc-800 dark:text-zinc-200">{f.name}</td>
+                    <td className="py-1.5 pr-3 text-zinc-700 dark:text-zinc-300">{f.sub_category}</td>
+                    {CATEGORY_LIST_RETURN_COLUMNS.map((c) => (
+                      <td key={c.field} className="py-1.5 pr-3 tabular-nums text-zinc-700 dark:text-zinc-300">
+                        {f[c.field] !== null ? `${f[c.field]}%` : "—"}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="mt-1.5 text-[10px] text-zinc-400 dark:text-zinc-500">
+            Returns shown for reference only -- not a ranking.
+          </p>
+        </>
+      )}
+    </details>
+  );
+}
+
 // A literal filtered subset of the Financial Data Setup -> FD Rates
 // table (same bank/type/insured/flexible badges, same tenure + rate
 // columns), scoped to one duration bracket, plus an ending-value column
@@ -204,6 +316,13 @@ function FdOptionsTable({ rows }: { rows: FdOptionRow[] }) {
 export default function NewMfInvestmentPanel() {
   const [profiles, setProfiles] = useState<InvestorProfile[]>([]);
   const [bands, setBands] = useState<DurationBand[]>([]);
+  const [mfUniverse, setMfUniverse] = useState<MfUniverseFund[]>([]);
+  // Every saved draft across every profile -- the "continue a previous
+  // draft" entry point shown before any profile is picked (e.g. right
+  // after an app restart), distinct from the single-profile resume
+  // banner below (which only knows about whichever profile is already
+  // selected).
+  const [allDrafts, setAllDrafts] = useState<MfInvestmentDraftListItem[]>([]);
   const [loadingStatics, setLoadingStatics] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -215,7 +334,6 @@ export default function NewMfInvestmentPanel() {
   const [fdConvenienceKey, setFdConvenienceKey] = useState<"own_only" | "open_to_explore" | "">("");
 
   const [figures, setFigures] = useState<RiskAppetiteFigures | null>(null);
-  const [figuresLoading, setFiguresLoading] = useState(false);
   const [fdOptions, setFdOptions] = useState<FdOptionsResult | null>(null);
   const [fdOptionsLoading, setFdOptionsLoading] = useState(false);
 
@@ -225,12 +343,27 @@ export default function NewMfInvestmentPanel() {
   // calculation for the same profile, not necessarily resume the old one.
   const [draft, setDraft] = useState<MfInvestmentDraft | null>(null);
   const [draftDismissed, setDraftDismissed] = useState(false);
+  // Set when a draft was just applied via the top-level "continue a
+  // previous draft" list -- tells the per-profile fetch effect below to
+  // come up already-dismissed for that one profile, so clicking
+  // "Continue" doesn't immediately get followed by a second "Resume
+  // where you left off?" banner asking the same thing again. A ref, not
+  // state: it only needs to be read inside that effect, never render
+  // anything itself.
+  const resumedViaListRef = useRef<number | null>(null);
 
   useEffect(() => {
-    Promise.all([fetchInvestorProfiles(), fetchDurationBands()])
-      .then(([p, b]) => {
+    Promise.all([
+      fetchInvestorProfiles(),
+      fetchDurationBands(),
+      fetchMfUniverse(),
+      fetchMfInvestmentDrafts(),
+    ])
+      .then(([p, b, m, d]) => {
         setProfiles(p);
         setBands(b);
+        setMfUniverse(m);
+        setAllDrafts(d);
       })
       .catch((e) => setError(e instanceof Error ? e.message : "Failed to load"))
       .finally(() => setLoadingStatics(false));
@@ -247,15 +380,12 @@ export default function NewMfInvestmentPanel() {
     const months = band.months;
     let cancelled = false;
     async function run() {
-      setFiguresLoading(true);
       setError(null);
       try {
         const f = await fetchRiskAppetiteFigures(amountLakhs, months);
         if (!cancelled) setFigures(f);
       } catch (e) {
         if (!cancelled) setError(e instanceof Error ? e.message : "Failed to calculate");
-      } finally {
-        if (!cancelled) setFiguresLoading(false);
       }
     }
     void run();
@@ -298,7 +428,7 @@ export default function NewMfInvestmentPanel() {
       .then((d) => {
         if (!cancelled) {
           setDraft(d);
-          setDraftDismissed(false);
+          setDraftDismissed(resumedViaListRef.current === profileId);
         }
       })
       .catch(() => {
@@ -335,6 +465,19 @@ export default function NewMfInvestmentPanel() {
     setRiskAppetiteKey(draft.risk_appetite ?? "");
     setFdConvenienceKey(draft.fd_convenience ?? "");
     setDraftDismissed(true);
+  }
+
+  // From the top-level "continue a previous draft" list, before any
+  // profile is selected -- picks the profile AND applies that profile's
+  // draft in one click, rather than requiring her to select the profile
+  // first and then separately click "Resume" on the per-profile banner.
+  function handleContinueDraft(item: MfInvestmentDraftListItem) {
+    resumedViaListRef.current = item.investor_profile_id;
+    setProfileId(item.investor_profile_id);
+    setAmountInput(item.amount_lakhs);
+    setDurationKey(item.duration_band_key ?? "");
+    setRiskAppetiteKey(item.risk_appetite ?? "");
+    setFdConvenienceKey(item.fd_convenience ?? "");
   }
 
   function pickDuration(key: DurationBandKey) {
@@ -391,6 +534,33 @@ export default function NewMfInvestmentPanel() {
         <p className="mt-4 text-sm text-zinc-500 dark:text-zinc-400">Loading…</p>
       ) : (
         <>
+          {profileId === "" && allDrafts.length > 0 && (
+            <div className="mt-5 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+              <p className="text-sm font-medium text-zinc-800 dark:text-zinc-200">
+                Continue a previous draft?
+              </p>
+              <div className="mt-2 space-y-2">
+                {allDrafts.map((d) => (
+                  <button
+                    key={d.investor_profile_id}
+                    type="button"
+                    onClick={() => handleContinueDraft(d)}
+                    className="block w-full rounded-lg border border-sky-200 bg-sky-50 p-3 text-left text-xs hover:bg-sky-100 dark:border-sky-900 dark:bg-sky-950/30 dark:hover:bg-sky-900/40"
+                  >
+                    <span className="font-medium text-sky-800 dark:text-sky-300">{d.profile_name}</span>{" "}
+                    <span className="text-sky-700 dark:text-sky-400">
+                      — ₹{d.amount_lakhs}L
+                      {d.duration_band_key &&
+                        ` · ${bands.find((b) => b.key === d.duration_band_key)?.label ?? d.duration_band_key}`}
+                      {d.risk_appetite && ` · ${RISK_LABELS[d.risk_appetite]}`} (updated{" "}
+                      {new Date(d.updated_at).toLocaleDateString()})
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
           <div className="mt-5 border-t border-zinc-200 pt-4 dark:border-zinc-800">
             <label className="block max-w-sm">
               <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
@@ -528,9 +698,88 @@ export default function NewMfInvestmentPanel() {
                 <span className="font-semibold text-zinc-900 dark:text-zinc-50">
                   ₹{formatLakhs(figures.base_return_lakhs)}L
                 </span>{" "}
-                over {selectedBand.label}. You can potentially earn higher via FDs or MFs.
+                over {selectedBand.months} months. You can potentially earn higher via FDs or MFs.
               </p>
-              <p className="mt-3 text-sm font-medium text-zinc-800 dark:text-zinc-200">
+
+              <div className="mt-4">
+                <p className="text-xs font-medium uppercase tracking-wide text-zinc-500">
+                  Behind the scenes — figures used above
+                </p>
+                <div className="mt-2 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+                    <p className="text-xs font-medium text-zinc-500">Savings (baseline)</p>
+                    <p className="mt-1 font-semibold text-zinc-900 dark:text-zinc-50">
+                      {formatSigned(Number((figures.base_return_lakhs - amountLakhs).toFixed(2)))}
+                    </p>
+                    <p className="text-xs text-zinc-500">
+                      ending value ₹{formatLakhs(figures.base_return_lakhs)}L at {figures.savings_rate_pct}%
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+                    <p className="text-xs font-medium text-zinc-500">Conservative (FD)</p>
+                    <p className="mt-1 font-semibold text-zinc-900 dark:text-zinc-50">
+                      {figures.conservative_gain_lakhs !== null
+                        ? formatSigned(figures.conservative_gain_lakhs)
+                        : "—"}
+                    </p>
+                    <p className="text-xs text-zinc-500">
+                      gain vs. savings ({figures.savings_rate_pct}%)
+                    </p>
+                    <p className="text-xs text-zinc-500">
+                      ending value{" "}
+                      {figures.conservative_value_lakhs !== null
+                        ? `₹${formatLakhs(figures.conservative_value_lakhs)}L`
+                        : "—"}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+                    <p className="text-xs font-medium text-zinc-500">Moderate</p>
+                    <p className="mt-1 font-semibold text-zinc-900 dark:text-zinc-50">
+                      {figures.moderate_gain_lakhs !== null ? formatSigned(figures.moderate_gain_lakhs) : "—"}
+                      {" / "}
+                      {figures.moderate_loss_lakhs !== null ? formatSigned(figures.moderate_loss_lakhs) : "—"}
+                    </p>
+                    <p className="text-xs text-zinc-500">gain / loss vs. savings</p>
+                    <p className="text-xs text-zinc-500">
+                      ending value{" "}
+                      {figures.moderate_best_value_lakhs !== null
+                        ? `₹${formatLakhs(figures.moderate_best_value_lakhs)}L`
+                        : "—"}
+                      {" / "}
+                      {figures.moderate_worst_value_lakhs !== null
+                        ? `₹${formatLakhs(figures.moderate_worst_value_lakhs)}L`
+                        : "—"}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
+                    <p className="text-xs font-medium text-zinc-500">
+                      Aggressive ({figures.benchmark_fund_name ?? "equity"})
+                    </p>
+                    <p className="mt-1 font-semibold text-zinc-900 dark:text-zinc-50">
+                      {figures.aggressive_gain_lakhs !== null
+                        ? formatSigned(figures.aggressive_gain_lakhs)
+                        : "—"}
+                      {" / "}
+                      {figures.aggressive_loss_lakhs !== null
+                        ? formatSigned(figures.aggressive_loss_lakhs)
+                        : "—"}
+                    </p>
+                    <p className="text-xs text-zinc-500">gain / loss vs. savings</p>
+                    <p className="text-xs text-zinc-500">
+                      ending value{" "}
+                      {figures.aggressive_best_value_lakhs !== null
+                        ? `₹${formatLakhs(figures.aggressive_best_value_lakhs)}L`
+                        : "—"}
+                      {" / "}
+                      {figures.aggressive_worst_value_lakhs !== null
+                        ? `₹${formatLakhs(figures.aggressive_worst_value_lakhs)}L`
+                        : "—"}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <p className="mt-4 text-sm font-medium text-zinc-800 dark:text-zinc-200">
                 Figuring out your risk appetite now. Which of these scenarios best match your goals?
               </p>
               <div className="mt-3 space-y-2">
@@ -670,93 +919,28 @@ export default function NewMfInvestmentPanel() {
             </div>
           )}
 
-          {amountValid && selectedBand && (
+          {riskAppetiteKey !== "" && mfInScope(riskAppetiteKey) && selectedBand && (
             <div className="mt-5 border-t border-zinc-200 pt-4 dark:border-zinc-800">
-              <p className="text-xs font-medium uppercase tracking-wide text-zinc-500">
-                Behind the scenes — figures used above
-              </p>
-              {figuresLoading ? (
-                <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">Calculating…</p>
-              ) : figures ? (
-                <div className="mt-2 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
-                  <div className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
-                    <p className="text-xs font-medium text-zinc-500">Savings (baseline)</p>
-                    <p className="mt-1 font-semibold text-zinc-900 dark:text-zinc-50">
-                      {formatSigned(Number((figures.base_return_lakhs - amountLakhs).toFixed(2)))}
+              {(() => {
+                const categories = MF_CATEGORY_MAP[riskAppetiteKey][selectedBand.key];
+                const categoryNames = categories.map((c) => MF_CATEGORY_LABELS[c]).join(" and ");
+                return (
+                  <>
+                    <p className="text-sm text-zinc-700 dark:text-zinc-300">
+                      Based on your {RISK_LABELS[riskAppetiteKey]} risk appetite and duration of{" "}
+                      {selectedBand.label}, <span className="font-semibold">{categoryNames}</span> funds
+                      are structured to fit your investment profile. Have questions about these
+                      categories? Ask in the chat below.
                     </p>
-                    <p className="text-xs text-zinc-500">
-                      ending value ₹{formatLakhs(figures.base_return_lakhs)}L at {figures.savings_rate_pct}%
-                    </p>
-                  </div>
-                  <div className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
-                    <p className="text-xs font-medium text-zinc-500">Conservative (FD)</p>
-                    <p className="mt-1 font-semibold text-zinc-900 dark:text-zinc-50">
-                      {figures.conservative_gain_lakhs !== null
-                        ? formatSigned(figures.conservative_gain_lakhs)
-                        : "—"}
-                    </p>
-                    <p className="text-xs text-zinc-500">
-                      gain vs. savings ({figures.savings_rate_pct}%)
-                    </p>
-                    <p className="text-xs text-zinc-500">
-                      ending value{" "}
-                      {figures.conservative_value_lakhs !== null
-                        ? `₹${formatLakhs(figures.conservative_value_lakhs)}L`
-                        : "—"}
-                    </p>
-                  </div>
-                  <div className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
-                    <p className="text-xs font-medium text-zinc-500">Moderate</p>
-                    <p className="mt-1 font-semibold text-zinc-900 dark:text-zinc-50">
-                      {figures.moderate_gain_lakhs !== null ? formatSigned(figures.moderate_gain_lakhs) : "—"}
-                      {" / "}
-                      {figures.moderate_loss_lakhs !== null ? formatSigned(figures.moderate_loss_lakhs) : "—"}
-                    </p>
-                    <p className="text-xs text-zinc-500">gain / loss vs. savings</p>
-                    <p className="text-xs text-zinc-500">
-                      ending value{" "}
-                      {figures.moderate_best_value_lakhs !== null
-                        ? `₹${formatLakhs(figures.moderate_best_value_lakhs)}L`
-                        : "—"}
-                      {" / "}
-                      {figures.moderate_worst_value_lakhs !== null
-                        ? `₹${formatLakhs(figures.moderate_worst_value_lakhs)}L`
-                        : "—"}
-                    </p>
-                  </div>
-                  <div className="rounded-lg border border-zinc-200 p-3 dark:border-zinc-800">
-                    <p className="text-xs font-medium text-zinc-500">
-                      Aggressive ({figures.benchmark_fund_name ?? "equity"})
-                    </p>
-                    <p className="mt-1 font-semibold text-zinc-900 dark:text-zinc-50">
-                      {figures.aggressive_gain_lakhs !== null
-                        ? formatSigned(figures.aggressive_gain_lakhs)
-                        : "—"}
-                      {" / "}
-                      {figures.aggressive_loss_lakhs !== null
-                        ? formatSigned(figures.aggressive_loss_lakhs)
-                        : "—"}
-                    </p>
-                    <p className="text-xs text-zinc-500">gain / loss vs. savings</p>
-                    <p className="text-xs text-zinc-500">
-                      ending value{" "}
-                      {figures.aggressive_best_value_lakhs !== null
-                        ? `₹${formatLakhs(figures.aggressive_best_value_lakhs)}L`
-                        : "—"}
-                      {" / "}
-                      {figures.aggressive_worst_value_lakhs !== null
-                        ? `₹${formatLakhs(figures.aggressive_worst_value_lakhs)}L`
-                        : "—"}
-                    </p>
-                  </div>
-                </div>
-              ) : (
-                <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">
-                  Not enough data to calculate yet.
-                </p>
-              )}
+                    {categories.map((c) => (
+                      <MfCategoryFundList key={c} category={c} funds={mfUniverse} />
+                    ))}
+                  </>
+                );
+              })()}
             </div>
           )}
+
         </>
       )}
     </div>
