@@ -13,6 +13,7 @@ import {
   analyzePortfolioReturn,
   simulateAllocationShift,
 } from "../portfolio-analysis.js";
+import { calculateRiskAppetiteFigures, listFdOptionsForBracket, DURATION_BANDS } from "../investment-options.js";
 import {
   activateCriticLlmModel,
   activateLlmModel,
@@ -33,6 +34,7 @@ import {
   getAgentRunStats,
   getFdDataSourceById,
   getMfDataSource,
+  getMfInvestmentDraft,
   getMfUniverseFundById,
   linkPendingActionsToRun,
   listAgentRuns,
@@ -45,6 +47,7 @@ import {
   listLlmModels,
   listMfHoldingsForProfile,
   listMfUniverse,
+  listMfInvestmentDrafts,
   listOngoingSipsForProfile,
   listPendingActions,
   loadFlows,
@@ -65,6 +68,7 @@ import {
   removeMfHolding,
   removeMfUniverseFund,
   replaceMfHoldingsForProfile,
+  saveMfInvestmentDraft,
   setBanksForProfile,
   stageFdRateScrapeProposal,
   updateBank,
@@ -1320,6 +1324,94 @@ apiRouter.get("/investor-profiles/:id/analysis/simulate-allocation", async (req,
     res.json(await simulateAllocationShift(Number(req.params.id), parsed.data.fixed_income_pct));
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to run simulation" });
+  }
+});
+
+// E1/E2/E3 -- "New MF Investment" flow (design_considerations.md).
+apiRouter.get("/investment-options/duration-bands", (_req, res) => {
+  res.json({ bands: DURATION_BANDS });
+});
+
+const riskAppetiteQuerySchema = z.object({
+  amount_lakhs: z.coerce.number().positive(),
+  duration_months: z.coerce.number().int().min(1).max(120),
+});
+
+apiRouter.get("/investment-options/risk-appetite", async (req, res, next) => {
+  const parsed = riskAppetiteQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    res.json(await calculateRiskAppetiteFigures(parsed.data.amount_lakhs, parsed.data.duration_months));
+  } catch (e) {
+    next(e);
+  }
+});
+
+// E5 -- FD convenience/comparison table.
+const fdOptionsQuerySchema = z.object({
+  amount_lakhs: z.coerce.number().positive(),
+  band_key: z.enum(["lt_6m", "6m_1y", "1_2y", "2_5y", "gte_5y"]),
+});
+
+apiRouter.get("/investor-profiles/:id/analysis/fd-comparison", async (req, res, next) => {
+  const parsed = fdOptionsQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    res.json(
+      await listFdOptionsForBracket(Number(req.params.id), parsed.data.amount_lakhs, parsed.data.band_key)
+    );
+  } catch (e) {
+    next(e);
+  }
+});
+
+// Entry point for "continue a previous draft" before any profile is even
+// selected (e.g. right after an app restart) -- lists every saved draft
+// across every profile, not just one.
+apiRouter.get("/mf-investment-drafts", async (_req, res, next) => {
+  try {
+    res.json({ drafts: await listMfInvestmentDrafts() });
+  } catch (e) {
+    next(e);
+  }
+});
+
+// State-persistence fix -- resume the "New MF Investment" flow where she
+// left off instead of losing in-progress state on navigation (e.g. the
+// "add one on the Profile page" link in E1/E5's empty-state prompts).
+apiRouter.get("/investor-profiles/:id/mf-investment-draft", async (req, res, next) => {
+  try {
+    const draft = await getMfInvestmentDraft(Number(req.params.id));
+    res.json({ draft });
+  } catch (e) {
+    next(e);
+  }
+});
+
+const mfInvestmentDraftBodySchema = z.object({
+  amount_lakhs: z.number().positive(),
+  duration_band_key: z.enum(["lt_6m", "6m_1y", "1_2y", "2_5y", "gte_5y"]).nullable(),
+  risk_appetite: z.enum(["conservative", "moderate", "aggressive"]).nullable(),
+  fd_convenience: z.enum(["own_only", "open_to_explore"]).nullable(),
+});
+
+apiRouter.put("/investor-profiles/:id/mf-investment-draft", async (req, res, next) => {
+  const parsed = mfInvestmentDraftBodySchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    await saveMfInvestmentDraft(Number(req.params.id), parsed.data);
+    res.status(204).end();
+  } catch (e) {
+    next(e);
   }
 });
 

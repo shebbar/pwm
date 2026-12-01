@@ -209,7 +209,7 @@ function debtTenureMonthsForSubCategory(subCategory: string): number | null {
  *  a NAV gap would be), falls back to the single closest bucket by
  *  distance rather than giving up -- an approximate tenure match is
  *  still a meaningful comparison, unlike a stale NAV. */
-async function bestFdRateForTenureMonths(months: number): Promise<number | null> {
+export async function bestFdRateForTenureMonths(months: number): Promise<number | null> {
   const targetDays = Math.floor(months * (365 / 12));
   const { rows: containing } = await pool.query<{ rate_pct: string }>(
     `SELECT rate_pct FROM fd_universe WHERE tenure_start_days <= $1 AND tenure_end_days >= $1 ORDER BY rate_pct DESC LIMIT 1`,

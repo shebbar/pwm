@@ -6,6 +6,7 @@ import {
   weightedReturnPct,
 } from "@/lib/api";
 import ChatPanel from "./ChatPanel";
+import NewMfInvestmentPanel from "./NewMfInvestmentPanel";
 
 function formatLakhs(n: number): string {
   return new Intl.NumberFormat("en-IN", {
@@ -133,6 +134,7 @@ export default async function DashboardPage() {
         </Link>
       </div>
 
+      <NewMfInvestmentPanel />
       <ChatPanel />
     </main>
   );

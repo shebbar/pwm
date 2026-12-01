@@ -921,6 +921,22 @@ export async function fetchMfUniverse(): Promise<MfUniverseFund[]> {
   return data.funds;
 }
 
+/** Arbitrary N-month trailing return for one fund -- not one of the 5
+ *  fixed return columns. First real frontend consumer of this endpoint
+ *  (E7 "Compare Trailing Returns"); it previously existed only on the
+ *  backend. */
+export async function fetchMfUniverseCustomReturn(fundId: number, months: number): Promise<number | null> {
+  const res = await fetch(`${apiBase()}/api/mf-universe/${fundId}/custom-return?months=${months}`, {
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(typeof err?.error === "string" ? err.error : `API error ${res.status}`);
+  }
+  const data = (await res.json()) as { return_pct: number | null };
+  return data.return_pct;
+}
+
 export async function addMfUniverseFund(input: MfUniverseFundInput): Promise<void> {
   const res = await fetch(`${apiBase()}/api/mf-universe`, {
     method: "POST",
@@ -1241,6 +1257,150 @@ export async function fetchBenchmarkComparison(profileId: number): Promise<Bench
   });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   return res.json();
+}
+
+// --- MF screener -- E1/E2/E3 "New MF Investment" flow ---
+
+export type DurationBandKey = "lt_6m" | "6m_1y" | "1_2y" | "2_5y" | "gte_5y";
+
+export type DurationBand = {
+  key: DurationBandKey;
+  label: string;
+  months: number;
+  tenure_start_days: number;
+  tenure_end_days: number | null;
+};
+
+export async function fetchDurationBands(): Promise<DurationBand[]> {
+  const res = await fetch(`${apiBase()}/api/investment-options/duration-bands`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  const data = (await res.json()) as { bands: DurationBand[] };
+  return data.bands;
+}
+
+export type RiskAppetiteFigures = {
+  duration_months: number;
+  savings_rate_pct: number;
+  best_fd_rate_pct: number | null;
+  benchmark_fund_name: string | null;
+  benchmark_best_window_pct: number | null;
+  benchmark_worst_window_pct: number | null;
+  conservative_gain_lakhs: number | null;
+  aggressive_gain_lakhs: number | null;
+  aggressive_loss_lakhs: number | null;
+  moderate_gain_lakhs: number | null;
+  moderate_loss_lakhs: number | null;
+  base_return_lakhs: number;
+  conservative_worst_value_lakhs: number;
+  moderate_worst_value_lakhs: number | null;
+  aggressive_worst_value_lakhs: number | null;
+  conservative_value_lakhs: number | null;
+  moderate_best_value_lakhs: number | null;
+  aggressive_best_value_lakhs: number | null;
+};
+
+export async function fetchRiskAppetiteFigures(
+  amountLakhs: number,
+  durationMonths: number
+): Promise<RiskAppetiteFigures> {
+  const res = await fetch(
+    `${apiBase()}/api/investment-options/risk-appetite?amount_lakhs=${amountLakhs}&duration_months=${durationMonths}`,
+    { cache: "no-store" }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(typeof err?.error === "string" ? err.error : `API error ${res.status}`);
+  }
+  return res.json();
+}
+
+export type FdOptionRow = {
+  fd_universe_id: number;
+  bank_id: number;
+  bank_name: string;
+  bank_type: BankType;
+  flexible_fd_available: boolean;
+  tenure_start_days: number;
+  tenure_end_days: number;
+  rate_pct: number;
+  effective_rate_pct: number;
+  women_rate_applied: boolean;
+  amount_lakhs: number;
+  is_mine: boolean;
+  is_preferred: boolean;
+};
+
+export type FdOptionsResult = {
+  has_my_banks: boolean;
+  rows: FdOptionRow[];
+};
+
+export async function fetchFdOptions(
+  profileId: number,
+  amountLakhs: number,
+  bandKey: DurationBandKey
+): Promise<FdOptionsResult> {
+  const res = await fetch(
+    `${apiBase()}/api/investor-profiles/${profileId}/analysis/fd-comparison?amount_lakhs=${amountLakhs}&band_key=${bandKey}`,
+    { cache: "no-store" }
+  );
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(typeof err?.error === "string" ? err.error : `API error ${res.status}`);
+  }
+  return res.json();
+}
+
+// State-persistence fix -- resume the "New MF Investment" flow where she
+// left off instead of losing in-progress state on navigation.
+export type MfInvestmentDraft = {
+  investor_profile_id: number;
+  amount_lakhs: string;
+  duration_band_key: DurationBandKey | null;
+  risk_appetite: "conservative" | "moderate" | "aggressive" | null;
+  fd_convenience: "own_only" | "open_to_explore" | null;
+  updated_at: string;
+};
+
+export async function fetchMfInvestmentDraft(profileId: number): Promise<MfInvestmentDraft | null> {
+  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/mf-investment-draft`, {
+    cache: "no-store",
+  });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  const data = (await res.json()) as { draft: MfInvestmentDraft | null };
+  return data.draft;
+}
+
+// Entry point for "continue a previous draft" before any profile is
+// selected (e.g. right after an app restart) -- every saved draft across
+// every profile, not just one.
+export type MfInvestmentDraftListItem = MfInvestmentDraft & { profile_name: string };
+
+export async function fetchMfInvestmentDrafts(): Promise<MfInvestmentDraftListItem[]> {
+  const res = await fetch(`${apiBase()}/api/mf-investment-drafts`, { cache: "no-store" });
+  if (!res.ok) throw new Error(`API error ${res.status}`);
+  const data = (await res.json()) as { drafts: MfInvestmentDraftListItem[] };
+  return data.drafts;
+}
+
+export async function saveMfInvestmentDraft(
+  profileId: number,
+  draft: {
+    amount_lakhs: number;
+    duration_band_key: DurationBandKey | null;
+    risk_appetite: "conservative" | "moderate" | "aggressive" | null;
+    fd_convenience: "own_only" | "open_to_explore" | null;
+  }
+): Promise<void> {
+  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/mf-investment-draft`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(draft),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(typeof err?.error === "string" ? err.error : `API error ${res.status}`);
+  }
 }
 
 /** Triggered only by the "Get a second opinion" button in the chat UI.
