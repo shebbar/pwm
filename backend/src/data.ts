@@ -745,12 +745,14 @@ export type FdUniverseRow = {
   tenure_start_days: number;
   tenure_end_days: number;
   rate_pct: string;
+  women_specific_rate_pct: string | null;
 };
 
 export async function listFdUniverse(): Promise<FdUniverseRow[]> {
   const { rows } = await pool.query<FdUniverseRow>(
     `SELECT fu.id, fu.data_source_id, fds.bank_id, b.name AS bank_name, b.type AS bank_type,
-            b.flexible_fd_available, fu.tenure_start_days, fu.tenure_end_days, fu.rate_pct
+            b.flexible_fd_available, fu.tenure_start_days, fu.tenure_end_days, fu.rate_pct,
+            fu.women_specific_rate_pct
      FROM fd_universe fu
      JOIN fd_data_source fds ON fds.id = fu.data_source_id
      JOIN banks b ON b.id = fds.bank_id
@@ -1855,4 +1857,56 @@ export async function recordSipInstallment(ongoingSipId: number, paymentDate: st
   } finally {
     client.release();
   }
+}
+
+// --- mf_investment_drafts: resume-in-progress state for the "New MF
+// Investment" flow (migration 025) -- one row per profile, upserted as
+// she progresses (amount -> duration -> risk -> FD convenience), so
+// navigating away and back doesn't lose what's already been entered. ---
+
+export type MfInvestmentDraftRow = {
+  investor_profile_id: number;
+  amount_lakhs: string;
+  duration_band_key: string | null;
+  risk_appetite: "conservative" | "moderate" | "aggressive" | null;
+  fd_convenience: "own_only" | "open_to_explore" | null;
+  updated_at: string;
+};
+
+export async function getMfInvestmentDraft(profileId: number): Promise<MfInvestmentDraftRow | null> {
+  const { rows } = await pool.query<MfInvestmentDraftRow>(
+    `SELECT investor_profile_id, amount_lakhs, duration_band_key, risk_appetite, fd_convenience, updated_at
+     FROM mf_investment_drafts WHERE investor_profile_id = $1`,
+    [profileId]
+  );
+  return rows[0] ?? null;
+}
+
+export type MfInvestmentDraftInput = {
+  amount_lakhs: number;
+  duration_band_key: string | null;
+  risk_appetite: "conservative" | "moderate" | "aggressive" | null;
+  fd_convenience: "own_only" | "open_to_explore" | null;
+};
+
+/** Upsert, not insert -- one draft per profile (UNIQUE investor_profile_id),
+ *  always overwritten with the latest in-progress state rather than
+ *  accumulating a history (a full "past runs" history is a separately-
+ *  scoped future feature, not this fix -- see design_considerations.md E6). */
+export async function saveMfInvestmentDraft(
+  profileId: number,
+  input: MfInvestmentDraftInput
+): Promise<void> {
+  await pool.query(
+    `INSERT INTO mf_investment_drafts
+       (investor_profile_id, amount_lakhs, duration_band_key, risk_appetite, fd_convenience, updated_at)
+     VALUES ($1, $2, $3, $4, $5, NOW())
+     ON CONFLICT (investor_profile_id) DO UPDATE
+     SET amount_lakhs = EXCLUDED.amount_lakhs,
+         duration_band_key = EXCLUDED.duration_band_key,
+         risk_appetite = EXCLUDED.risk_appetite,
+         fd_convenience = EXCLUDED.fd_convenience,
+         updated_at = NOW()`,
+    [profileId, input.amount_lakhs, input.duration_band_key, input.risk_appetite, input.fd_convenience]
+  );
 }

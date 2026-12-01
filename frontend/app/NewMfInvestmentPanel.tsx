@@ -3,14 +3,20 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import {
+  BANK_TYPE_LABELS,
   fetchDurationBands,
-  fetchFdComparison,
+  fetchFdOptions,
   fetchInvestorProfiles,
+  fetchMfInvestmentDraft,
   fetchRiskAppetiteFigures,
+  isInsured,
+  saveMfInvestmentDraft,
   type DurationBand,
   type DurationBandKey,
-  type FdComparisonResult,
+  type FdOptionRow,
+  type FdOptionsResult,
   type InvestorProfile,
+  type MfInvestmentDraft,
   type RiskAppetiteFigures,
 } from "@/lib/api";
 
@@ -108,56 +114,85 @@ function principalNote(worstValueLakhs: number | null, amountLakhs: number): str
   return "This benchmark's worst historical window for this duration was still a net gain, not a loss -- reflects its limited (~7yr) track record, not a guarantee against loss.";
 }
 
-// E5: FD is only in scope when the chosen risk appetite actually involves
-// an FD leg -- conservative is 100% FD, moderate blends FD with equity,
-// aggressive (E3's "aggressive == equity" assumption) has none.
+// E5: FD is only in scope for conservative (2026-12-01, corrected -- FD
+// is a conservative-only instrument; moderate's "safer" leg comes from
+// Fixed Income *mutual funds* in E6's MF shortlist instead, not actual
+// bank FDs, matching E6's own duration/risk -> mf category table, which
+// already treats moderate and aggressive the same way: both get an MF
+// list, neither gets the FD table).
 function fdInScope(riskAppetiteKey: RiskAppetiteKey | ""): boolean {
-  return riskAppetiteKey === "conservative" || riskAppetiteKey === "moderate";
+  return riskAppetiteKey === "conservative";
 }
 
-function FdComparisonTable({ comparison }: { comparison: FdComparisonResult }) {
-  if (comparison.rows.length === 0) {
+// A literal filtered subset of the Financial Data Setup -> FD Rates
+// table (same bank/type/insured/flexible badges, same tenure + rate
+// columns), scoped to one duration bracket, plus an ending-value column
+// specific to this flow's amount. A bank can appear multiple times, once
+// per real tenure row that falls fully inside the bracket -- intentional,
+// not a bug (see listFdOptionsForBracket's doc comment).
+function FdOptionsTable({ rows }: { rows: FdOptionRow[] }) {
+  if (rows.length === 0) {
     return (
       <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">
-        No FD rate data on file yet for any bank.
+        No FD rates on file fall fully within this duration.
       </p>
     );
   }
-  const durationLabels = comparison.rows[0].amounts.map((a) => a.label);
   return (
     <div className="mt-2 overflow-x-auto">
       <table className="min-w-full text-left text-xs">
         <thead>
           <tr className="border-b border-zinc-200 dark:border-zinc-800">
             <th className="py-1.5 pr-3 font-medium text-zinc-500">Bank</th>
-            {durationLabels.map((label) => (
-              <th key={label} className="py-1.5 pr-3 font-medium text-zinc-500">
-                {label}
-              </th>
-            ))}
+            <th className="py-1.5 pr-3 font-medium text-zinc-500">Tenure (days)</th>
+            <th className="py-1.5 pr-3 font-medium text-zinc-500">Rate</th>
+            <th className="py-1.5 pr-3 font-medium text-zinc-500">Ending value</th>
           </tr>
         </thead>
         <tbody>
-          {comparison.rows.map((row) => (
-            <tr key={row.bank_id} className="border-b border-zinc-100 dark:border-zinc-900">
+          {rows.map((row) => (
+            <tr key={row.fd_universe_id} className="border-b border-zinc-100 dark:border-zinc-900">
               <td className="py-1.5 pr-3 font-medium text-zinc-800 dark:text-zinc-200">
-                {row.bank_name}
+                {row.bank_name}{" "}
+                <span className="text-zinc-400 dark:text-zinc-500">({BANK_TYPE_LABELS[row.bank_type]})</span>{" "}
+                <span
+                  title={isInsured(row.bank_type) ? "DICGC-insured up to Rs 5L" : "Not DICGC-insured"}
+                  className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                    isInsured(row.bank_type)
+                      ? "bg-emerald-100 text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300"
+                      : "bg-amber-100 text-amber-800 dark:bg-amber-950/50 dark:text-amber-300"
+                  }`}
+                >
+                  {isInsured(row.bank_type) ? "Insured ≤ ₹5L" : "Not insured"}
+                </span>{" "}
+                {row.flexible_fd_available && (
+                  <span className="rounded bg-sky-100 px-1.5 py-0.5 text-[10px] font-medium text-sky-800 dark:bg-sky-950/50 dark:text-sky-300">
+                    Flexible payout
+                  </span>
+                )}{" "}
                 {row.is_preferred && (
-                  <span className="ml-1.5 rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
+                  <span className="rounded-full bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-300">
                     preferred
                   </span>
                 )}
                 {row.is_mine && !row.is_preferred && (
-                  <span className="ml-1.5 rounded-full bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 dark:bg-zinc-900 dark:text-zinc-400">
+                  <span className="rounded-full bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600 dark:bg-zinc-900 dark:text-zinc-400">
                     yours
                   </span>
                 )}
               </td>
-              {row.amounts.map((a) => (
-                <td key={a.months} className="py-1.5 pr-3 tabular-nums text-zinc-700 dark:text-zinc-300">
-                  {a.amount_lakhs !== null ? `₹${formatLakhs(a.amount_lakhs)}L` : "—"}
-                </td>
-              ))}
+              <td className="py-1.5 pr-3 tabular-nums text-zinc-700 dark:text-zinc-300">
+                {row.tenure_start_days}–{row.tenure_end_days}
+              </td>
+              <td className="py-1.5 pr-3 tabular-nums text-zinc-700 dark:text-zinc-300">
+                {row.effective_rate_pct}%
+                {row.women_rate_applied && (
+                  <span className="ml-1 text-[10px] text-zinc-400 dark:text-zinc-500">(women&apos;s rate)</span>
+                )}
+              </td>
+              <td className="py-1.5 pr-3 tabular-nums text-zinc-700 dark:text-zinc-300">
+                ₹{formatLakhs(row.amount_lakhs)}L
+              </td>
             </tr>
           ))}
         </tbody>
@@ -181,8 +216,15 @@ export default function NewMfInvestmentPanel() {
 
   const [figures, setFigures] = useState<RiskAppetiteFigures | null>(null);
   const [figuresLoading, setFiguresLoading] = useState(false);
-  const [fdComparison, setFdComparison] = useState<FdComparisonResult | null>(null);
-  const [fdComparisonLoading, setFdComparisonLoading] = useState(false);
+  const [fdOptions, setFdOptions] = useState<FdOptionsResult | null>(null);
+  const [fdOptionsLoading, setFdOptionsLoading] = useState(false);
+
+  // State-persistence fix: a saved draft for the currently selected
+  // profile, offered via a dismissible banner rather than silently
+  // auto-applied -- she might deliberately want to start a new
+  // calculation for the same profile, not necessarily resume the old one.
+  const [draft, setDraft] = useState<MfInvestmentDraft | null>(null);
+  const [draftDismissed, setDraftDismissed] = useState(false);
 
   useEffect(() => {
     Promise.all([fetchInvestorProfiles(), fetchDurationBands()])
@@ -223,28 +265,77 @@ export default function NewMfInvestmentPanel() {
   }, [amountValid, amountLakhs, durationKey, bands]);
 
   useEffect(() => {
-    const band = bands.find((b) => b.key === durationKey);
-    if (profileId === "" || !amountValid || !band || !fdInScope(riskAppetiteKey)) return;
-    const months = band.months;
+    if (profileId === "" || !amountValid || durationKey === "" || !fdInScope(riskAppetiteKey)) return;
     const id = profileId;
+    const key = durationKey;
     let cancelled = false;
     async function run() {
-      setFdComparisonLoading(true);
+      setFdOptionsLoading(true);
       setError(null);
       try {
-        const c = await fetchFdComparison(id, amountLakhs, months);
-        if (!cancelled) setFdComparison(c);
+        const c = await fetchFdOptions(id, amountLakhs, key);
+        if (!cancelled) setFdOptions(c);
       } catch (e) {
-        if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load FD comparison");
+        if (!cancelled) setError(e instanceof Error ? e.message : "Failed to load FD options");
       } finally {
-        if (!cancelled) setFdComparisonLoading(false);
+        if (!cancelled) setFdOptionsLoading(false);
       }
     }
     void run();
     return () => {
       cancelled = true;
     };
-  }, [profileId, amountValid, amountLakhs, durationKey, bands, riskAppetiteKey]);
+  }, [profileId, amountValid, amountLakhs, durationKey, riskAppetiteKey]);
+
+  // Fetch the selected profile's saved draft (if any) so it can be
+  // offered via the resume banner. profileId only ever goes back to ""
+  // via handleProfileChange below, which clears draft state itself --
+  // this effect only needs to handle the fetch path.
+  useEffect(() => {
+    if (profileId === "") return;
+    let cancelled = false;
+    fetchMfInvestmentDraft(profileId)
+      .then((d) => {
+        if (!cancelled) {
+          setDraft(d);
+          setDraftDismissed(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setDraft(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [profileId]);
+
+  // Auto-save the in-progress state as she fills it in -- debounced so
+  // typing the amount doesn't fire a save per keystroke. Best-effort: a
+  // failed save just means a later resume won't have the latest state,
+  // not worth surfacing as a user-facing error for a background
+  // convenience feature.
+  useEffect(() => {
+    if (profileId === "" || !amountValid) return;
+    const id = profileId;
+    const handle = setTimeout(() => {
+      void saveMfInvestmentDraft(id, {
+        amount_lakhs: amountLakhs,
+        duration_band_key: durationKey === "" ? null : durationKey,
+        risk_appetite: riskAppetiteKey === "" ? null : riskAppetiteKey,
+        fd_convenience: fdConvenienceKey === "" ? null : fdConvenienceKey,
+      }).catch(() => {});
+    }, 600);
+    return () => clearTimeout(handle);
+  }, [profileId, amountValid, amountLakhs, durationKey, riskAppetiteKey, fdConvenienceKey]);
+
+  function handleResumeDraft() {
+    if (!draft) return;
+    setAmountInput(draft.amount_lakhs);
+    setDurationKey(draft.duration_band_key ?? "");
+    setRiskAppetiteKey(draft.risk_appetite ?? "");
+    setFdConvenienceKey(draft.fd_convenience ?? "");
+    setDraftDismissed(true);
+  }
 
   function pickDuration(key: DurationBandKey) {
     setDurationKey(key);
@@ -266,7 +357,13 @@ export default function NewMfInvestmentPanel() {
 
   function handleProfileChange(value: number | "") {
     setProfileId(value);
+    setAmountInput("");
+    setDurationKey("");
+    setNotSureOpen(false);
+    setRiskAppetiteKey("");
     setFdConvenienceKey("");
+    setDraft(null);
+    setDraftDismissed(false);
   }
 
   return (
@@ -320,6 +417,36 @@ export default function NewMfInvestmentPanel() {
                 </Link>
                 .
               </p>
+            )}
+
+            {draft && !draftDismissed && (
+              <div className="mt-3 max-w-sm rounded-lg border border-sky-200 bg-sky-50 p-3 text-xs dark:border-sky-900 dark:bg-sky-950/30">
+                <p className="font-medium text-sky-800 dark:text-sky-300">
+                  Resume where you left off ({new Date(draft.updated_at).toLocaleDateString()})?
+                </p>
+                <p className="mt-1 text-sky-700 dark:text-sky-400">
+                  ₹{draft.amount_lakhs}L
+                  {draft.duration_band_key &&
+                    ` · ${bands.find((b) => b.key === draft.duration_band_key)?.label ?? draft.duration_band_key}`}
+                  {draft.risk_appetite && ` · ${RISK_LABELS[draft.risk_appetite]}`}
+                </p>
+                <div className="mt-2 flex gap-2">
+                  <button
+                    type="button"
+                    onClick={handleResumeDraft}
+                    className="rounded-md bg-sky-700 px-2.5 py-1 text-xs font-medium text-white hover:bg-sky-800 dark:bg-sky-600 dark:hover:bg-sky-500"
+                  >
+                    Resume
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDraftDismissed(true)}
+                    className="rounded-md border border-sky-300 px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-100 dark:border-sky-700 dark:text-sky-300 dark:hover:bg-sky-900/40"
+                  >
+                    Start fresh
+                  </button>
+                </div>
+              </div>
             )}
 
             {profileId !== "" && (
@@ -464,21 +591,13 @@ export default function NewMfInvestmentPanel() {
             </div>
           )}
 
-          {riskAppetiteKey !== "" && !fdInScope(riskAppetiteKey) && (
-            <div className="mt-5 border-t border-zinc-200 pt-4 dark:border-zinc-800">
-              <p className="text-sm text-zinc-700 dark:text-zinc-300">
-                All set, coming up with a list of investment avenues for you to research.
-              </p>
-            </div>
-          )}
-
           {riskAppetiteKey !== "" && fdInScope(riskAppetiteKey) && selectedBand && (
             <div className="mt-5 border-t border-zinc-200 pt-4 dark:border-zinc-800">
-              {fdComparisonLoading ? (
-                <p className="text-sm text-zinc-500 dark:text-zinc-400">Loading FD comparison…</p>
-              ) : fdComparison ? (
+              {fdOptionsLoading ? (
+                <p className="text-sm text-zinc-500 dark:text-zinc-400">Loading FD options…</p>
+              ) : fdOptions ? (
                 <>
-                  {!fdComparison.has_my_banks ? (
+                  {!fdOptions.has_my_banks ? (
                     <p className="text-sm text-zinc-700 dark:text-zinc-300">
                       You haven&apos;t set a preferred bank yet —{" "}
                       <Link href="/profile" className="underline">
@@ -488,16 +607,18 @@ export default function NewMfInvestmentPanel() {
                     </p>
                   ) : (
                     (() => {
-                      const preferredRow = fdComparison.rows.find((r) => r.is_preferred);
-                      const fdReturn = preferredRow?.amounts.find((a) => a.months === selectedBand.months)
-                        ?.amount_lakhs;
+                      const myRows = fdOptions.rows.filter((r) => r.is_preferred);
+                      const best = myRows.reduce<FdOptionRow | null>(
+                        (acc, r) => (acc === null || r.amount_lakhs > acc.amount_lakhs ? r : acc),
+                        null
+                      );
                       return (
                         <p className="text-sm text-zinc-700 dark:text-zinc-300">
-                          {fdReturn != null ? (
+                          {best ? (
                             <>
                               Your bank&apos;s FD gives{" "}
                               <span className="font-semibold text-zinc-900 dark:text-zinc-50">
-                                ₹{formatLakhs(fdReturn)}L
+                                ₹{formatLakhs(best.amount_lakhs)}L
                               </span>{" "}
                               after {selectedBand.label}.{" "}
                             </>
@@ -535,12 +656,13 @@ export default function NewMfInvestmentPanel() {
                       2. I&apos;m open to explore other FDs that offer higher rates.
                     </button>
                   </div>
-                  <FdComparisonTable comparison={fdComparison} />
-                  {fdConvenienceKey !== "" && (
-                    <p className="mt-3 text-sm text-zinc-700 dark:text-zinc-300">
-                      All set, coming up with a list of investment avenues for you to research.
-                    </p>
-                  )}
+                  <FdOptionsTable
+                    rows={
+                      fdConvenienceKey === "own_only"
+                        ? fdOptions.rows.filter((r) => r.is_mine)
+                        : fdOptions.rows
+                    }
+                  />
                 </>
               ) : (
                 <p className="text-sm text-zinc-500 dark:text-zinc-400">Not enough data to compare yet.</p>

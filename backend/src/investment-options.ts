@@ -20,22 +20,30 @@ export type DurationBand = {
   key: DurationBandKey;
   label: string;
   months: number;
+  // The band's real day-count bracket -- used by E5 to select every
+  // fd_universe row *fully contained* within it (tenure_end_days null
+  // means open-ended, the "5+ years" band). Distinct from `months`
+  // (a single representative midpoint, still used by E3's sliding
+  // window / FD-rate lookup, which need one number, not a range).
+  tenure_start_days: number;
+  tenure_end_days: number | null;
 };
 
 // Representative midpoint (in months) for each band -- E3's calculations
 // need a single number to run the sliding window / FD-tenure lookup
 // against, not a range. The single source of truth for both the E2 picker
 // (frontend fetches this list rather than hardcoding its own copy) and
-// E3's math. The open-ended "5+ years" band is capped at 84 months (7
-// years) rather than left unbounded -- the longest horizon this app can
-// actually back with real data (NAV history starts ~2013, FD tenure bands
-// don't extend indefinitely either).
+// E3/E5's math. The open-ended "5+ years" band's midpoint is capped at 84
+// months (7 years) for E3's purposes (the longest horizon this app can
+// actually back with real NAV data) -- its E5 bracket, by contrast, is
+// genuinely open-ended (tenure_end_days: null), since a real bank's FD
+// tenure can run well past 7 years and E5 shouldn't hide those rows.
 export const DURATION_BANDS: DurationBand[] = [
-  { key: "lt_6m", label: "< 6 months", months: 3 },
-  { key: "6m_1y", label: "6 months - 1 year", months: 9 },
-  { key: "1_2y", label: "1 - 2 years", months: 18 },
-  { key: "2_5y", label: "2 - 5 years", months: 42 },
-  { key: "gte_5y", label: "5+ years", months: 84 },
+  { key: "lt_6m", label: "< 6 months", months: 3, tenure_start_days: 0, tenure_end_days: 182 },
+  { key: "6m_1y", label: "6 months - 1 year", months: 9, tenure_start_days: 183, tenure_end_days: 365 },
+  { key: "1_2y", label: "1 - 2 years", months: 18, tenure_start_days: 366, tenure_end_days: 730 },
+  { key: "2_5y", label: "2 - 5 years", months: 42, tenure_start_days: 731, tenure_end_days: 1825 },
+  { key: "gte_5y", label: "5+ years", months: 84, tenure_start_days: 1826, tenure_end_days: null },
 ];
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -261,94 +269,118 @@ export async function calculateRiskAppetiteFigures(
   };
 }
 
-export type FdComparisonAmount = {
-  months: number;
-  label: string;
-  amount_lakhs: number | null;
-};
-
-export type FdComparisonRow = {
+export type FdOptionRow = {
+  fd_universe_id: number;
   bank_id: number;
   bank_name: string;
+  bank_type: FdUniverseRow["bank_type"];
+  flexible_fd_available: boolean;
+  tenure_start_days: number;
+  tenure_end_days: number;
+  rate_pct: number;
+  // The rate actually used for amount_lakhs -- equal to rate_pct unless
+  // the profile is female and this row has a women_specific_rate_pct on
+  // file, in which case that (typically higher) rate applies instead.
+  // women_rate_applied flags when that substitution happened, so the UI
+  // can show it rather than silently using a different number than
+  // rate_pct without explanation.
+  effective_rate_pct: number;
+  women_rate_applied: boolean;
+  amount_lakhs: number;
   is_mine: boolean;
-  // True only for the profile's single preferred bank (F5.1) -- "Your
-  // bank's FD gives Rs X" in E5's question text refers to this one
-  // specifically, not just any bank she's linked. Always false for
-  // "other" (not-mine) rows.
   is_preferred: boolean;
-  amounts: FdComparisonAmount[];
 };
 
-export type FdComparisonResult = {
+export type FdOptionsResult = {
   has_my_banks: boolean;
-  rows: FdComparisonRow[];
+  rows: FdOptionRow[];
 };
 
-// No nearest-tenure fallback here (unlike bestFdRateForTenureMonths) -- a
-// comparison table is more honest showing "no rate on file for this bank
-// at this duration" as a gap (null cell) than silently substituting a
-// nearby bucket's rate for one specific bank.
-function rateForTenure(rows: FdUniverseRow[], months: number): number | null {
-  const targetDays = Math.floor(months * (365 / 12));
-  const containing = rows.filter((r) => r.tenure_start_days <= targetDays && r.tenure_end_days >= targetDays);
-  if (containing.length === 0) return null;
-  return Math.max(...containing.map((r) => Number(r.rate_pct)));
+async function profileGender(profileId: number): Promise<"male" | "female" | null> {
+  const { rows } = await pool.query<{ gender: "male" | "female" | null }>(
+    `SELECT gender FROM investor_profiles WHERE id = $1`,
+    [profileId]
+  );
+  return rows[0]?.gender ?? null;
 }
 
-/** E5's comparison table: her own bank(s) (preferred + additional -- the
- *  F5.1 "already linked, no new KYC needed" set) alongside the top 5 other
- *  banks she isn't using yet, each shown across all 5 duration bands
- *  (DURATION_BANDS -- same single source of truth as E2, not a separate
- *  hardcoded list). "Other" banks are ranked by their rate at
- *  `rankingDurationMonths` (the duration she actually picked in E2) -- the
- *  single most relevant number for "is switching worth it for MY
- *  timeline" -- even though the table itself shows every band for a
- *  fuller picture. `has_my_banks` is false when the profile has no
- *  preferred/additional bank set yet (F5.1 not filled in) -- the caller
- *  shows a prompt to set one rather than silently only showing "other"
- *  banks. */
-export async function compareFdOptions(
+/** E5's full FD menu for one duration bracket -- every real fd_universe
+ *  row (every bank + NBFC) whose tenure range is *fully contained*
+ *  within the bracket's boundary (DURATION_BANDS' own tenure_start_days/
+ *  tenure_end_days, the same bracket the E2 picker's label describes),
+ *  not a coarse single-point sample. A bank can and does appear multiple
+ *  times, once per qualifying tenure row (e.g. HDFC has 6 distinct bands
+ *  inside "< 6 months") -- this is deliberately "a filtered subset of
+ *  the Financial Data Setup -> FD Rates table", not a reduced/ranked
+ *  view, so nothing a real bank offers within the bracket is hidden (the
+ *  previous 5-point-sample design silently missed real special-tenure
+ *  rates -- e.g. a bank's single-day 8%+ special bucket landing a few
+ *  weeks outside the one sampled point -- see design_considerations.md's
+ *  E5 review). Rows whose range extends outside the bracket (even if it
+ *  overlaps it) are excluded entirely -- "fully contained", not
+ *  "overlaps" -- so a long-tenure bank never shows up looking like a
+ *  short-tenure option.
+ *
+ *  Each row's ending value is grown over its OWN real tenure (the
+ *  midpoint of that specific row's start/end days), not the bracket's
+ *  representative midpoint -- a 95-day bucket and a 178-day bucket in
+ *  the same "< 6 months" bracket compound for genuinely different
+ *  lengths of time.
+ *
+ *  Applies the profile's women-specific rate override
+ *  (fd_universe.women_specific_rate_pct) when the profile's gender is
+ *  female and a row has one on file -- previously ignored everywhere in
+ *  this app despite existing for exactly this purpose (migration 018).
+ *
+ *  `has_my_banks` is false when the profile has no preferred/additional
+ *  bank set yet (F5.1 not filled in) -- the caller shows a prompt to set
+ *  one rather than silently treating every bank as "not mine". */
+export async function listFdOptionsForBracket(
   profileId: number,
   amountLakhs: number,
-  rankingDurationMonths: number
-): Promise<FdComparisonResult> {
-  const myBanks = await listBanksForProfile(profileId);
-  const myBankIds = new Set(myBanks.map((b) => b.bank_id));
+  bandKey: DurationBandKey
+): Promise<FdOptionsResult> {
+  const band = DURATION_BANDS.find((b) => b.key === bandKey);
+  if (!band) throw new Error(`Unknown duration band "${bandKey}".`);
 
-  const universe = await listFdUniverse();
-  const byBank = new Map<number, { bankName: string; rows: FdUniverseRow[] }>();
-  for (const row of universe) {
-    const entry = byBank.get(row.bank_id);
-    if (entry) entry.rows.push(row);
-    else byBank.set(row.bank_id, { bankName: row.bank_name, rows: [row] });
-  }
+  const [myBanks, universe, gender] = await Promise.all([
+    listBanksForProfile(profileId),
+    listFdUniverse(),
+    profileGender(profileId),
+  ]);
+  const myBankPreferredById = new Map(myBanks.map((b) => [b.bank_id, b.is_preferred]));
 
-  const others = Array.from(byBank.entries())
-    .filter(([bankId]) => !myBankIds.has(bankId))
-    .map(([bankId, info]) => ({
-      bankId,
-      bankName: info.bankName,
-      rankingRate: rateForTenure(info.rows, rankingDurationMonths),
-    }))
-    .filter((b): b is { bankId: number; bankName: string; rankingRate: number } => b.rankingRate !== null)
-    .sort((a, b) => b.rankingRate - a.rankingRate)
-    .slice(0, 5);
+  const inBracket = universe.filter(
+    (r) =>
+      r.tenure_start_days >= band.tenure_start_days &&
+      (band.tenure_end_days === null || r.tenure_end_days <= band.tenure_end_days)
+  );
 
-  const bankList = [
-    ...myBanks.map((b) => ({ bankId: b.bank_id, bankName: b.bank_name, isMine: true, isPreferred: b.is_preferred })),
-    ...others.map((o) => ({ bankId: o.bankId, bankName: o.bankName, isMine: false, isPreferred: false })),
-  ];
-
-  const rows: FdComparisonRow[] = bankList.map(({ bankId, bankName, isMine, isPreferred }) => {
-    const info = byBank.get(bankId);
-    const amounts: FdComparisonAmount[] = DURATION_BANDS.map((band) => {
-      const rate = info ? rateForTenure(info.rows, band.months) : null;
-      const amount =
-        rate !== null ? Number(simpleInterestGrowthLakhs(amountLakhs, rate, band.months / 12).toFixed(2)) : null;
-      return { months: band.months, label: band.label, amount_lakhs: amount };
-    });
-    return { bank_id: bankId, bank_name: bankName, is_mine: isMine, is_preferred: isPreferred, amounts };
+  const rows: FdOptionRow[] = inBracket.map((r) => {
+    const baseRate = Number(r.rate_pct);
+    const womenRate = r.women_specific_rate_pct !== null ? Number(r.women_specific_rate_pct) : null;
+    const womenRateApplied = gender === "female" && womenRate !== null;
+    const effectiveRate = womenRateApplied ? (womenRate as number) : baseRate;
+    const rowYears = (r.tenure_start_days + r.tenure_end_days) / 2 / 365;
+    const isMine = myBankPreferredById.has(r.bank_id);
+    return {
+      fd_universe_id: r.id,
+      bank_id: r.bank_id,
+      bank_name: r.bank_name,
+      bank_type: r.bank_type,
+      flexible_fd_available: r.flexible_fd_available,
+      tenure_start_days: r.tenure_start_days,
+      tenure_end_days: r.tenure_end_days,
+      rate_pct: baseRate,
+      effective_rate_pct: effectiveRate,
+      women_rate_applied: womenRateApplied,
+      amount_lakhs: Number(simpleInterestGrowthLakhs(amountLakhs, effectiveRate, rowYears).toFixed(2)),
+      is_mine: isMine,
+      is_preferred: isMine && myBankPreferredById.get(r.bank_id) === true,
+    };
   });
+
+  rows.sort((a, b) => a.bank_name.localeCompare(b.bank_name) || a.tenure_start_days - b.tenure_start_days);
 
   return { has_my_banks: myBanks.length > 0, rows };
 }
