@@ -89,6 +89,7 @@ const MIGRATION_FILES = [
   "023_ongoing_sips.sql",
   "024_mf_benchmark_weights.sql",
   "025_mf_investment_drafts.sql",
+  "026_mf_navs_regular_plan.sql",
 ];
 
 export async function runMigrations(): Promise<void> {

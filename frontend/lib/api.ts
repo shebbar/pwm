@@ -865,6 +865,7 @@ export const MF_CAP_SIZE_LABELS: Record<MfCapSize, string> = {
 export type MfUniverseFund = {
   id: number;
   scheme_code: string;
+  regular_scheme_code: string | null;
   isin: string | null;
   name: string;
   amc_name: string;
@@ -884,6 +885,7 @@ export type MfUniverseFund = {
 
 export type MfUniverseFundInput = {
   scheme_code: string;
+  regular_scheme_code: string | null;
   isin: string | null;
   name: string;
   amc_name: string;
@@ -978,6 +980,20 @@ export async function backfillMfUniverseFund(id: number): Promise<{ fetched: num
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(extractMfUniverseErrorMessage(err, `Backfill failed (${res.status})`));
+  }
+  const data = (await res.json()) as { fetched: number; inserted: number };
+  return data;
+}
+
+/** Same as backfillMfUniverseFund, but for the Regular-plan NAV series
+ *  (migration 026) -- only usable once regular_scheme_code is set on the
+ *  fund. Fixes a Regular holding's current_value, which used to be
+ *  (over)valued off the Direct NAV. */
+export async function backfillMfUniverseRegularFund(id: number): Promise<{ fetched: number; inserted: number }> {
+  const res = await fetch(`${apiBase()}/api/mf-universe/${id}/backfill-regular`, { method: "POST" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(extractMfUniverseErrorMessage(err, `Backfill (Regular) failed (${res.status})`));
   }
   const data = (await res.json()) as { fetched: number; inserted: number };
   return data;

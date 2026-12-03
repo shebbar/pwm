@@ -931,6 +931,10 @@ const mfCapSizeSchema = z.enum(["large", "mid", "small", "diversified"]);
 
 const mfUniverseFields = {
   scheme_code: z.string().trim().min(1),
+  // Only set for a fund where a real holding is Regular (migration 026) --
+  // not part of the CSV bulk path (bulkUpsertMfUniverseFunds never writes
+  // this column), same "single-fund form only" treatment as is_benchmark.
+  regular_scheme_code: z.string().trim().min(1).nullable().optional().default(null),
   isin: z.string().trim().min(1).nullable().optional().default(null),
   name: z.string().trim().min(1),
   amc_name: z.string().trim().min(1),
@@ -971,6 +975,7 @@ const bulkMfUniverseSchema = z
 function toMfUniverseInput(data: z.infer<typeof mfUniverseSchema>): MfUniverseInput {
   return {
     scheme_code: data.scheme_code,
+    regular_scheme_code: data.regular_scheme_code,
     isin: data.isin,
     name: data.name,
     amc_name: data.amc_name,
@@ -1104,6 +1109,30 @@ apiRouter.post("/mf-universe/:id/backfill", async (req, res) => {
     res.json({ ok: true, fetched: navs.length, inserted });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to backfill fund" });
+  }
+});
+
+// Same one-time bootstrap as the Direct backfill above, but for the
+// Regular-plan NAV series (migration 026) -- only meaningful once
+// regular_scheme_code has been curated for this fund, since that's the
+// only source for which scheme code to pull.
+apiRouter.post("/mf-universe/:id/backfill-regular", async (req, res) => {
+  const id = Number(req.params.id);
+  try {
+    const fund = await getMfUniverseFundById(id);
+    if (!fund) {
+      res.status(404).json({ error: `No fund with id ${id}` });
+      return;
+    }
+    if (!fund.regular_scheme_code) {
+      res.status(400).json({ error: "This fund has no regular_scheme_code set yet -- edit the fund to add it first." });
+      return;
+    }
+    const navs = await fetchHistoricalNavs(fund.regular_scheme_code);
+    const inserted = await backfillMfNavs(id, navs, false);
+    res.json({ ok: true, fetched: navs.length, inserted });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to backfill fund's Regular NAVs" });
   }
 });
 

@@ -5,6 +5,7 @@ import { CollapsibleSection } from "@/components/CollapsibleSection";
 import {
   addMfUniverseFund,
   backfillMfUniverseFund,
+  backfillMfUniverseRegularFund,
   bulkUploadMfUniverse,
   fetchMfUniverse,
   MF_CAP_SIZE_LABELS,
@@ -267,6 +268,7 @@ function csvRowsToFundInputs(rows: string[][]): Omit<MfUniverseFundInput, "is_be
     }
     return {
       scheme_code: schemeCode,
+      regular_scheme_code: null,
       isin: get("isin") || null,
       name,
       amc_name: amcName,
@@ -281,6 +283,7 @@ function csvRowsToFundInputs(rows: string[][]): Omit<MfUniverseFundInput, "is_be
 function emptyFundForm(): MfUniverseFundInput {
   return {
     scheme_code: "",
+    regular_scheme_code: null,
     isin: null,
     name: "",
     amc_name: "",
@@ -303,6 +306,8 @@ function FundRow({
   onRemove,
   onBackfill,
   backfilling,
+  onBackfillRegular,
+  backfillingRegular,
 }: {
   fund: MfUniverseFund;
   analysisPeriod: AnalysisPeriod;
@@ -310,10 +315,13 @@ function FundRow({
   onRemove: (id: number) => void;
   onBackfill: (id: number) => void;
   backfilling: boolean;
+  onBackfillRegular: (id: number) => void;
+  backfillingRegular: boolean;
 }) {
   const [editing, setEditing] = useState(false);
   const [form, setForm] = useState<MfUniverseFundInput>({
     scheme_code: fund.scheme_code,
+    regular_scheme_code: fund.regular_scheme_code,
     isin: fund.isin,
     name: fund.name,
     amc_name: fund.amc_name,
@@ -327,6 +335,7 @@ function FundRow({
   const resetForm = () =>
     setForm({
       scheme_code: fund.scheme_code,
+      regular_scheme_code: fund.regular_scheme_code,
       isin: fund.isin,
       name: fund.name,
       amc_name: fund.amc_name,
@@ -412,6 +421,17 @@ function FundRow({
           >
             {backfilling ? "Backfilling…" : "Backfill NAVs"}
           </button>
+          {fund.regular_scheme_code && (
+            <button
+              type="button"
+              disabled={backfillingRegular}
+              onClick={() => onBackfillRegular(fund.id)}
+              title="Backfills this fund's Regular-plan NAV series, so a Regular holding of this fund gets an accurate current_value instead of the Direct NAV."
+              className="ml-2 px-2 py-1 text-xs font-medium text-amber-700 hover:underline disabled:opacity-60 dark:text-amber-400"
+            >
+              {backfillingRegular ? "Backfilling…" : "Backfill Regular NAVs"}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setEditing(true)}
@@ -444,7 +464,14 @@ function FundRow({
           <input
             value={form.scheme_code}
             onChange={(e) => setForm((f) => ({ ...f, scheme_code: e.target.value }))}
-            placeholder="Scheme code"
+            placeholder="Scheme code (Direct)"
+            className="rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-900"
+          />
+          <input
+            value={form.regular_scheme_code ?? ""}
+            onChange={(e) => setForm((f) => ({ ...f, regular_scheme_code: e.target.value || null }))}
+            placeholder="Scheme code (Regular, optional)"
+            title="Only needed if a real holding is Regular -- lets Backfill Regular NAVs fix that holding's current_value."
             className="rounded-md border border-zinc-300 bg-white px-2 py-1 text-sm dark:border-zinc-700 dark:bg-zinc-900"
           />
           <input
@@ -544,6 +571,7 @@ export function MfUniverseSection() {
   const [adding, setAdding] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [backfillingId, setBackfillingId] = useState<number | null>(null);
+  const [backfillingRegularId, setBackfillingRegularId] = useState<number | null>(null);
   const [recomputingAll, setRecomputingAll] = useState(false);
   const [collapsedCategories, setCollapsedCategories] = useState<Set<MfCategory>>(new Set());
   const [analyzedCategories, setAnalyzedCategories] = useState<Set<MfCategory>>(new Set());
@@ -635,6 +663,21 @@ export function MfUniverseSection() {
       setError(e instanceof Error ? e.message : "Backfill failed");
     } finally {
       setBackfillingId(null);
+    }
+  };
+
+  const handleBackfillRegular = async (id: number) => {
+    setError(null);
+    setUploadResult(null);
+    setBackfillingRegularId(id);
+    try {
+      const { fetched, inserted } = await backfillMfUniverseRegularFund(id);
+      setUploadResult(`Fetched ${fetched} Regular NAV${fetched === 1 ? "" : "s"}, inserted ${inserted} new row${inserted === 1 ? "" : "s"}.`);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Backfill (Regular) failed");
+    } finally {
+      setBackfillingRegularId(null);
     }
   };
 
@@ -852,6 +895,8 @@ export function MfUniverseSection() {
                           onRemove={handleRemoveFund}
                           onBackfill={handleBackfill}
                           backfilling={backfillingId === f.id}
+                          onBackfillRegular={handleBackfillRegular}
+                          backfillingRegular={backfillingRegularId === f.id}
                         />
                       ))}
                   </Fragment>
@@ -877,13 +922,25 @@ export function MfUniverseSection() {
           </label>
           <label className="block">
             <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
-              Scheme code
+              Scheme code (Direct)
             </span>
             <input
               type="text"
               required
               value={form.scheme_code}
               onChange={(e) => setForm((f) => ({ ...f, scheme_code: e.target.value }))}
+              className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            />
+          </label>
+          <label className="block">
+            <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
+              Scheme code (Regular, optional)
+            </span>
+            <input
+              type="text"
+              value={form.regular_scheme_code ?? ""}
+              onChange={(e) => setForm((f) => ({ ...f, regular_scheme_code: e.target.value || null }))}
+              title="Only needed if a real holding is Regular -- lets Backfill Regular NAVs fix that holding's current_value."
               className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
             />
           </label>
