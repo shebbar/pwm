@@ -1770,13 +1770,24 @@ export async function listOngoingSipsForProfile(profileId: number): Promise<Ongo
  *  is recomputed afterward so it reflects the new money immediately,
  *  not just invested_value. A fund with no NAV data that close yet
  *  still gets the payment recorded; units_bought is null in that case
- *  (a named gap, not a reason to block recording real money paid in). */
+ *  (a named gap, not a reason to block recording real money paid in).
+ *
+ *  `unitsBoughtOverride`, when given, is used as-is instead of the NAV
+ *  estimate -- a real broker's actual allocation (e.g. "I set up the SIP
+ *  on Groww, it's allocated the next working day, then I enter it here")
+ *  is authoritative over our own derived guess, same trust direction as
+ *  everywhere else in this app, just pointed the other way: here the
+ *  third party (the broker's confirmed allocation) outranks our own
+ *  calculation, since unlike NAVs/rates, there's no independently
+ *  verifiable "true" number we could derive ourselves -- only what the
+ *  broker actually allocated. */
 async function applyInstallment(
   client: Queryable,
   ongoingSipId: number,
   mfHoldingsId: number,
   paymentDate: string,
-  amount: number
+  amount: number,
+  unitsBoughtOverride?: number | null
 ): Promise<void> {
   const { rows: holdingRows } = await client.query(`SELECT mf_universe_id FROM mf_holdings WHERE id = $1`, [
     mfHoldingsId,
@@ -1784,11 +1795,16 @@ async function applyInstallment(
   if (holdingRows.length === 0) throw new Error(`No holding with id ${mfHoldingsId}`);
   const mfUniverseId = Number(holdingRows[0].mf_universe_id);
 
-  const found = await findNavOnOrBefore(client, mfUniverseId, new Date(paymentDate));
-  const unitsBought =
-    found && Math.abs(found.navDate.getTime() - new Date(paymentDate).getTime()) / MS_PER_DAY <= NAV_DATE_TOLERANCE_DAYS
-      ? Number(((amount * 100000) / found.nav).toFixed(4))
-      : null;
+  let unitsBought: number | null;
+  if (unitsBoughtOverride !== undefined && unitsBoughtOverride !== null) {
+    unitsBought = unitsBoughtOverride;
+  } else {
+    const found = await findNavOnOrBefore(client, mfUniverseId, new Date(paymentDate));
+    unitsBought =
+      found && Math.abs(found.navDate.getTime() - new Date(paymentDate).getTime()) / MS_PER_DAY <= NAV_DATE_TOLERANCE_DAYS
+        ? Number(((amount * 100000) / found.nav).toFixed(4))
+        : null;
+  }
 
   try {
     await client.query(
@@ -1813,26 +1829,62 @@ async function applyInstallment(
   await recomputeHoldingsCurrentValue(mfUniverseId, client);
 }
 
+/** Either an existing holding to attach the new SIP to, or enough to
+ *  create one on the fly -- see createOngoingSip's own comment for why
+ *  the latter exists. */
+export type OngoingSipTarget =
+  | { kind: "existing_holding"; mfHoldingsId: number }
+  | { kind: "new_fund"; investorProfileId: number; mfUniverseId: number; isDirect: boolean };
+
+/** "Set up a new SIP" previously only let her pick from funds already in
+ *  mf_holdings -- the schema's FK (ongoing_sips -> mf_holdings, not
+ *  mf_universe) was never meant to force a separate "add the fund as a
+ *  holding first" step, just to keep is_direct resolution on the
+ *  holdings row rather than a duplicate column here (see migration
+ *  023's own comment) -- a brand-new SIP-only position was always
+ *  supposed to be representable as a holding with 0/null units and
+ *  invested_value (applyInstallment already COALESCEs both to 0, so a
+ *  fresh holding works with zero special-casing). This was just never
+ *  wired up in the UI, which is the actual bug: she had to know to add
+ *  a placeholder holding by hand first. `new_fund` creates that holding
+ *  row inside the same transaction instead -- `ON CONFLICT ... DO
+ *  UPDATE SET id = mf_holdings.id` reuses an existing row if one somehow
+ *  already exists for that exact (profile, fund, is_direct) rather than
+ *  erroring, in case the caller's holdings list was stale. */
 export async function createOngoingSip(
-  mfHoldingsId: number,
+  target: OngoingSipTarget,
   monthlyAmount: number,
-  startDate: string
+  startDate: string,
+  unitsBought?: number | null
 ): Promise<number> {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
+    let mfHoldingsId: number;
+    if (target.kind === "existing_holding") {
+      mfHoldingsId = target.mfHoldingsId;
+    } else {
+      const { rows } = await client.query<{ id: number }>(
+        `INSERT INTO mf_holdings (investor_profile_id, mf_universe_id, is_direct, units, invested_value)
+         VALUES ($1, $2, $3, NULL, NULL)
+         ON CONFLICT (investor_profile_id, mf_universe_id, is_direct) DO UPDATE SET id = mf_holdings.id
+         RETURNING id`,
+        [target.investorProfileId, target.mfUniverseId, target.isDirect]
+      );
+      mfHoldingsId = rows[0].id;
+    }
     const { rows } = await client.query<{ id: number }>(
       `INSERT INTO ongoing_sips (mf_holdings_id, monthly_amount, start_date) VALUES ($1, $2, $3) RETURNING id`,
       [mfHoldingsId, monthlyAmount, startDate]
     );
     const ongoingSipId = rows[0].id;
-    await applyInstallment(client, ongoingSipId, mfHoldingsId, startDate, monthlyAmount);
+    await applyInstallment(client, ongoingSipId, mfHoldingsId, startDate, monthlyAmount, unitsBought);
     await client.query("COMMIT");
     return ongoingSipId;
   } catch (err) {
     await client.query("ROLLBACK");
     if ((err as { code?: string }).code === "23503") {
-      throw new Error(`No holding with id ${mfHoldingsId}`);
+      throw new Error(target.kind === "existing_holding" ? `No holding with id ${target.mfHoldingsId}` : "Invalid profile or fund");
     }
     throw err;
   } finally {
@@ -1840,7 +1892,11 @@ export async function createOngoingSip(
   }
 }
 
-export async function recordSipInstallment(ongoingSipId: number, paymentDate: string): Promise<void> {
+export async function recordSipInstallment(
+  ongoingSipId: number,
+  paymentDate: string,
+  unitsBought?: number | null
+): Promise<void> {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
@@ -1849,7 +1905,14 @@ export async function recordSipInstallment(ongoingSipId: number, paymentDate: st
       [ongoingSipId]
     );
     if (rows.length === 0) throw new Error(`No ongoing SIP with id ${ongoingSipId}`);
-    await applyInstallment(client, ongoingSipId, rows[0].mf_holdings_id, paymentDate, Number(rows[0].monthly_amount));
+    await applyInstallment(
+      client,
+      ongoingSipId,
+      rows[0].mf_holdings_id,
+      paymentDate,
+      Number(rows[0].monthly_amount),
+      unitsBought
+    );
     await client.query("COMMIT");
   } catch (err) {
     await client.query("ROLLBACK");
