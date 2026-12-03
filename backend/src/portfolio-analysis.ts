@@ -68,12 +68,21 @@ export type DirectVsRegularSummary = {
   direct_count: number;
   regular_count: number;
   total_count: number;
+  direct_current_value: number;
+  regular_current_value: number;
 };
 
 export async function analyzeDirectVsRegular(profileId: number): Promise<DirectVsRegularSummary> {
   const holdings = await listMfHoldingsForProfile(profileId);
-  const direct_count = holdings.filter((h) => h.is_direct).length;
-  return { direct_count, regular_count: holdings.length - direct_count, total_count: holdings.length };
+  const directHoldings = holdings.filter((h) => h.is_direct);
+  const regularHoldings = holdings.filter((h) => !h.is_direct);
+  return {
+    direct_count: directHoldings.length,
+    regular_count: regularHoldings.length,
+    total_count: holdings.length,
+    direct_current_value: Number(sumCurrent(directHoldings).toFixed(2)),
+    regular_current_value: Number(sumCurrent(regularHoldings).toFixed(2)),
+  };
 }
 
 export type PortfolioReturnSummary = {
@@ -155,12 +164,15 @@ export type BenchmarkComparisonEntry = {
   benchmark_name: string;
   benchmark_return_3y_pct: number;
   delta_pct: number;
+  current_value: number;
 };
 
 export type BenchmarkComparisonResult = {
   beating: BenchmarkComparisonEntry[];
   lagging: BenchmarkComparisonEntry[];
   excluded_count: number;
+  beating_total_current_value: number;
+  lagging_total_current_value: number;
 };
 
 // SEBI debt-fund sub-categories with an explicit Macaulay-duration or
@@ -274,8 +286,10 @@ export async function analyzeBenchmarkComparison(profileId: number): Promise<Ben
     sub_category: string;
     return_3y_pct: string | null;
     category: string;
+    current_value: string | null;
   }>(
-    `SELECT u.id AS mf_universe_id, u.name AS fund_name, u.cap_size, u.sub_category, u.return_3y_pct, u.category
+    `SELECT u.id AS mf_universe_id, u.name AS fund_name, u.cap_size, u.sub_category, u.return_3y_pct, u.category,
+            h.current_value
      FROM mf_holdings h
      JOIN mf_universe u ON u.id = h.mf_universe_id
      WHERE h.investor_profile_id = $1`,
@@ -312,6 +326,7 @@ export async function analyzeBenchmarkComparison(profileId: number): Promise<Ben
       benchmark_name: benchmarkName,
       benchmark_return_3y_pct: Number(benchmarkReturn3yPct.toFixed(2)),
       delta_pct: Number((fund_return_3y_pct - benchmarkReturn3yPct).toFixed(2)),
+      current_value: row.current_value !== null ? Number(row.current_value) : 0,
     };
     if (entry.delta_pct >= 0) beating.push(entry);
     else lagging.push(entry);
@@ -361,7 +376,16 @@ export async function analyzeBenchmarkComparison(profileId: number): Promise<Ben
   beating.sort((a, b) => b.delta_pct - a.delta_pct);
   lagging.sort((a, b) => a.delta_pct - b.delta_pct);
 
-  return { beating, lagging, excluded_count };
+  const sumEntryCurrentValue = (entries: BenchmarkComparisonEntry[]) =>
+    Number(entries.reduce((sum, e) => sum + e.current_value, 0).toFixed(2));
+
+  return {
+    beating,
+    lagging,
+    excluded_count,
+    beating_total_current_value: sumEntryCurrentValue(beating),
+    lagging_total_current_value: sumEntryCurrentValue(lagging),
+  };
 }
 
 export type AssetComposition = {

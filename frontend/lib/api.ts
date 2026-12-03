@@ -1263,6 +1263,8 @@ export type DirectVsRegularSummary = {
   direct_count: number;
   regular_count: number;
   total_count: number;
+  direct_current_value: number;
+  regular_current_value: number;
 };
 
 export async function fetchDirectVsRegular(profileId: number): Promise<DirectVsRegularSummary> {
@@ -1281,12 +1283,15 @@ export type BenchmarkComparisonEntry = {
   benchmark_name: string;
   benchmark_return_3y_pct: number;
   delta_pct: number;
+  current_value: number;
 };
 
 export type BenchmarkComparisonResult = {
   beating: BenchmarkComparisonEntry[];
   lagging: BenchmarkComparisonEntry[];
   excluded_count: number;
+  beating_total_current_value: number;
+  lagging_total_current_value: number;
 };
 
 export async function fetchBenchmarkComparison(profileId: number): Promise<BenchmarkComparisonResult> {
