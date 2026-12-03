@@ -1227,11 +1227,15 @@ export default function NewMfInvestmentPanel() {
                 </p>
                 <p className="text-zinc-700 dark:text-zinc-300">
                   {portfolioAnalysis.directVsRegular.direct_count} of{" "}
-                  {portfolioAnalysis.directVsRegular.total_count} funds in Direct plans.
+                  {portfolioAnalysis.directVsRegular.total_count} funds (₹
+                  {portfolioAnalysis.directVsRegular.direct_current_value.toFixed(2)}L) in Direct plans, ₹
+                  {portfolioAnalysis.directVsRegular.regular_current_value.toFixed(2)}L in Regular.
                 </p>
                 <p className="text-zinc-700 dark:text-zinc-300">
-                  {portfolioAnalysis.benchmarkComparison.beating.length} beating benchmark,{" "}
-                  {portfolioAnalysis.benchmarkComparison.lagging.length} lagging
+                  {portfolioAnalysis.benchmarkComparison.beating.length} beating benchmark (₹
+                  {portfolioAnalysis.benchmarkComparison.beating_total_current_value.toFixed(2)}L),{" "}
+                  {portfolioAnalysis.benchmarkComparison.lagging.length} lagging (₹
+                  {portfolioAnalysis.benchmarkComparison.lagging_total_current_value.toFixed(2)}L)
                   {portfolioAnalysis.benchmarkComparison.excluded_count > 0 &&
                     ` (${portfolioAnalysis.benchmarkComparison.excluded_count} excluded)`}
                   .

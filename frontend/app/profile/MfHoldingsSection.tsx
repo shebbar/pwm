@@ -80,16 +80,20 @@ function fmtPct(value: number | null): string {
 
 function BenchmarkTable({
   title,
+  totalCurrentValue,
   entries,
   tone,
 }: {
   title: string;
+  totalCurrentValue: number;
   entries: BenchmarkComparisonEntry[];
   tone: "positive" | "negative";
 }) {
   return (
     <div>
-      <h4 className="text-xs font-semibold uppercase tracking-wide text-zinc-500">{title}</h4>
+      <h4 className="text-xs font-semibold uppercase tracking-wide text-zinc-500">
+        {title} -- ₹{totalCurrentValue.toFixed(2)}L
+      </h4>
       {entries.length === 0 ? (
         <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">None.</p>
       ) : (
@@ -829,13 +833,25 @@ export function MfHoldingsSection() {
                     Direct vs. Regular
                   </h4>
                   <p className="mt-2 text-sm text-zinc-700 dark:text-zinc-300">
-                    {analysis.directVsRegular.direct_count} of {analysis.directVsRegular.total_count} funds are
-                    in Direct plans ({analysis.directVsRegular.regular_count} in Regular).
+                    {analysis.directVsRegular.direct_count} of {analysis.directVsRegular.total_count} funds (₹
+                    {analysis.directVsRegular.direct_current_value.toFixed(2)}L) are in Direct plans (
+                    {analysis.directVsRegular.regular_count} funds, ₹
+                    {analysis.directVsRegular.regular_current_value.toFixed(2)}L, in Regular).
                   </p>
                 </div>
 
-                <BenchmarkTable title="Beating benchmark" entries={analysis.benchmarkComparison.beating} tone="positive" />
-                <BenchmarkTable title="Lagging benchmark" entries={analysis.benchmarkComparison.lagging} tone="negative" />
+                <BenchmarkTable
+                  title="Beating benchmark"
+                  totalCurrentValue={analysis.benchmarkComparison.beating_total_current_value}
+                  entries={analysis.benchmarkComparison.beating}
+                  tone="positive"
+                />
+                <BenchmarkTable
+                  title="Lagging benchmark"
+                  totalCurrentValue={analysis.benchmarkComparison.lagging_total_current_value}
+                  entries={analysis.benchmarkComparison.lagging}
+                  tone="negative"
+                />
                 {analysis.benchmarkComparison.excluded_count > 0 && (
                   <p className="text-xs text-zinc-500 dark:text-zinc-400">
                     {analysis.benchmarkComparison.excluded_count} fund(s) excluded from the benchmark comparison --
