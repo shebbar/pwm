@@ -935,7 +935,10 @@ export async function updateMfDataSource(
 /** The ongoing daily NAV feed -- unlike mf-scraper/backfill.ts's one-
  *  time historical pull per fund from mfapi.in, this is a single fetch
  *  of AMFI's whole-market NAVAll.txt (one row per scheme, today's NAV
- *  only) matched against whatever funds already exist in mf_universe.
+ *  only) matched against whatever funds already exist in mf_universe --
+ *  both the Direct scheme_code and, when set, the Regular
+ *  regular_scheme_code (migration 026), so a fund's Regular NAV series
+ *  stays as fresh as its Direct one once it's been backfilled once.
  *  Scheme codes not in the catalog are silently ignored -- this app only
  *  ever wants NAVs for curated funds, not all ~40,000 schemes AMFI
  *  tracks. Same derived-column refresh as backfillMfNavs: return
@@ -953,10 +956,18 @@ export async function refreshMfDataSource(): Promise<{ matched: number; inserted
   const text = await fetchAmfiNavAll(source.source_uri);
   const parsedRows = parseAmfiNavAll(text);
 
-  const { rows: catalogRows } = await pool.query<{ id: number; scheme_code: string }>(
-    `SELECT id, scheme_code FROM mf_universe`
-  );
-  const idByCode = new Map(catalogRows.map((r) => [r.scheme_code, r.id]));
+  const { rows: catalogRows } = await pool.query<{
+    id: number;
+    scheme_code: string;
+    regular_scheme_code: string | null;
+  }>(`SELECT id, scheme_code, regular_scheme_code FROM mf_universe`);
+  const targetByCode = new Map<string, { mfUniverseId: number; isDirect: boolean }>();
+  for (const r of catalogRows) {
+    targetByCode.set(r.scheme_code, { mfUniverseId: r.id, isDirect: true });
+    if (r.regular_scheme_code) {
+      targetByCode.set(r.regular_scheme_code, { mfUniverseId: r.id, isDirect: false });
+    }
+  }
 
   const client = await pool.connect();
   try {
@@ -964,15 +975,15 @@ export async function refreshMfDataSource(): Promise<{ matched: number; inserted
     let inserted = 0;
     const touchedFundIds = new Set<number>();
     for (const row of parsedRows) {
-      const mfUniverseId = idByCode.get(row.schemeCode);
-      if (mfUniverseId === undefined) continue;
+      const target = targetByCode.get(row.schemeCode);
+      if (target === undefined) continue;
       const { rowCount } = await client.query(
-        `INSERT INTO mf_navs (mf_universe_id, nav_date, nav) VALUES ($1, $2, $3)
-         ON CONFLICT (mf_universe_id, nav_date) DO NOTHING`,
-        [mfUniverseId, row.navDate, row.nav]
+        `INSERT INTO mf_navs (mf_universe_id, is_direct, nav_date, nav) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (mf_universe_id, is_direct, nav_date) DO NOTHING`,
+        [target.mfUniverseId, target.isDirect, row.navDate, row.nav]
       );
       if (rowCount) inserted += rowCount;
-      touchedFundIds.add(mfUniverseId);
+      touchedFundIds.add(target.mfUniverseId);
     }
     for (const mfUniverseId of touchedFundIds) {
       await client.query(`UPDATE mf_universe SET last_refreshed_date = NOW()::date WHERE id = $1`, [
@@ -1093,6 +1104,7 @@ export type MfCapSize = "large" | "mid" | "small" | "diversified";
 export type MfUniverseRow = {
   id: number;
   scheme_code: string;
+  regular_scheme_code: string | null;
   isin: string | null;
   name: string;
   amc_name: string;
@@ -1111,7 +1123,7 @@ export type MfUniverseRow = {
 };
 
 const MF_UNIVERSE_SELECT = `
-  SELECT id, scheme_code, isin, name, amc_name, category, sub_category, cap_size, is_benchmark,
+  SELECT id, scheme_code, regular_scheme_code, isin, name, amc_name, category, sub_category, cap_size, is_benchmark,
          expense_ratio_pct, latest_return_pct, return_6m_pct, return_1y_pct, return_3y_pct,
          return_5y_pct, to_char(last_refreshed_date, 'YYYY-MM-DD') AS last_refreshed_date, created_at
   FROM mf_universe`;
@@ -1129,9 +1141,12 @@ export async function getMfUniverseFundById(id: number): Promise<MfUniverseRow |
 /** Fields a human curates directly -- excludes is_benchmark (only ever
  *  set via the single-fund add/edit form, not the CSV bulk path) and the
  *  computed return columns (filled by a future refresh job, not entered
- *  by hand). */
+ *  by hand). regular_scheme_code is optional (migration 026): only funds
+ *  where a real holding is Regular need it set, to unlock an accurate
+ *  current_value for that holding via "Backfill Regular NAVs". */
 export type MfUniverseInput = {
   scheme_code: string;
+  regular_scheme_code: string | null;
   isin: string | null;
   name: string;
   amc_name: string;
@@ -1144,10 +1159,11 @@ export type MfUniverseInput = {
 export async function addMfUniverseFund(input: MfUniverseInput, isBenchmark: boolean): Promise<void> {
   try {
     await pool.query(
-      `INSERT INTO mf_universe (scheme_code, isin, name, amc_name, category, sub_category, cap_size, expense_ratio_pct, is_benchmark)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      `INSERT INTO mf_universe (scheme_code, regular_scheme_code, isin, name, amc_name, category, sub_category, cap_size, expense_ratio_pct, is_benchmark)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
       [
         input.scheme_code,
+        input.regular_scheme_code,
         input.isin,
         input.name,
         input.amc_name,
@@ -1172,11 +1188,12 @@ export async function updateMfUniverseFund(
   isBenchmark: boolean
 ): Promise<void> {
   const { rowCount } = await pool.query(
-    `UPDATE mf_universe SET scheme_code = $1, isin = $2, name = $3, amc_name = $4, category = $5,
-            sub_category = $6, cap_size = $7, expense_ratio_pct = $8, is_benchmark = $9
-     WHERE id = $10`,
+    `UPDATE mf_universe SET scheme_code = $1, regular_scheme_code = $2, isin = $3, name = $4, amc_name = $5,
+            category = $6, sub_category = $7, cap_size = $8, expense_ratio_pct = $9, is_benchmark = $10
+     WHERE id = $11`,
     [
       input.scheme_code,
+      input.regular_scheme_code,
       input.isin,
       input.name,
       input.amc_name,
@@ -1250,13 +1267,14 @@ const MS_PER_DAY = 24 * 60 * 60 * 1000;
 async function findNavOnOrBefore(
   client: Queryable,
   mfUniverseId: number,
-  targetDate: Date
+  targetDate: Date,
+  isDirect: boolean = true
 ): Promise<{ nav: number; navDate: Date } | null> {
   const { rows } = await client.query(
     `SELECT nav, nav_date FROM mf_navs
-     WHERE mf_universe_id = $1 AND nav_date <= $2
+     WHERE mf_universe_id = $1 AND is_direct = $2 AND nav_date <= $3
      ORDER BY nav_date DESC LIMIT 1`,
-    [mfUniverseId, targetDate.toISOString().slice(0, 10)]
+    [mfUniverseId, isDirect, targetDate.toISOString().slice(0, 10)]
   );
   if (rows.length === 0) return null;
   return { nav: Number(rows[0].nav), navDate: new Date(rows[0].nav_date) };
@@ -1264,11 +1282,12 @@ async function findNavOnOrBefore(
 
 async function getLatestNav(
   mfUniverseId: number,
-  db: Queryable
+  db: Queryable,
+  isDirect: boolean = true
 ): Promise<{ nav: number; navDate: Date } | null> {
   const { rows } = await db.query(
-    `SELECT nav, nav_date FROM mf_navs WHERE mf_universe_id = $1 ORDER BY nav_date DESC LIMIT 1`,
-    [mfUniverseId]
+    `SELECT nav, nav_date FROM mf_navs WHERE mf_universe_id = $1 AND is_direct = $2 ORDER BY nav_date DESC LIMIT 1`,
+    [mfUniverseId, isDirect]
   );
   if (rows.length === 0) return null;
   return { nav: Number(rows[0].nav), navDate: new Date(rows[0].nav_date) };
@@ -1283,7 +1302,12 @@ async function getLatestNav(
  *  same "named gap, not silently forced" treatment used everywhere else
  *  in this feature. Takes the same Queryable duck-type as the rest of
  *  this file so it can run inside an existing transaction (see
- *  backfillMfNavs) or standalone against the shared pool. */
+ *  backfillMfNavs) or standalone against the shared pool. Deliberately
+ *  Direct-only (getLatestNav/findNavOnOrBefore's isDirect default) even
+ *  for a fund with a Regular NAV series too -- these columns are the
+ *  universe-wide comparison/shortlisting numbers (E1-E7, benchmarking),
+ *  and new money should go Direct anyway. A specific Regular holding's
+ *  own current_value is handled separately, see recomputeHoldingsCurrentValue. */
 export async function recomputeMfReturns(mfUniverseId: number, db: Queryable = pool): Promise<void> {
   const latest = await getLatestNav(mfUniverseId, db);
   if (!latest) return;
@@ -1366,25 +1390,32 @@ export async function calculateCustomPeriodReturn(
  *  converted to this app's Rs-Lakhs convention. Never trusted from an
  *  import (see F5.2, 2026-11-27): same "derive, don't import" principle
  *  already applied to the return columns above. One UPDATE across every
- *  matching holding, since current_value only depends on the fund and
- *  the holding's own units, not on which specific holding triggered the
- *  recompute. A holding with no units, or a fund with no NAV history
- *  yet, gets/keeps current_value null rather than a stale or wrong
- *  number -- a Regular-plan holding's current_value is a named
- *  approximation using the Direct-plan NAV series (see mf_holdings'
- *  schema comment), not a gap. */
+ *  matching holding, since current_value only depends on the fund, the
+ *  holding's own units, and the holding's own plan, not on which specific
+ *  holding triggered the recompute. Each holding uses the NAV series
+ *  matching its own is_direct (fixed 2026-12-03 -- a Regular holding used
+ *  to be valued off the Direct NAV, overstating current_value by the
+ *  expense-ratio gap compounded over the hold period; see migration 026).
+ *  A holding with no units, or no NAV history yet for its own plan, gets/
+ *  keeps current_value null rather than a stale or wrong number -- a
+ *  Regular holding whose Regular scheme code hasn't been backfilled yet
+ *  is a named gap, not silently valued off the wrong plan's NAV. */
 export async function recomputeHoldingsCurrentValue(
   mfUniverseId: number,
   db: Queryable = pool
 ): Promise<void> {
-  const latest = await getLatestNav(mfUniverseId, db);
+  const latestDirect = await getLatestNav(mfUniverseId, db, true);
+  const latestRegular = await getLatestNav(mfUniverseId, db, false);
   await db.query(
     `UPDATE mf_holdings
-     SET current_value = CASE WHEN units IS NOT NULL AND $1::numeric IS NOT NULL
-                               THEN ROUND((units * $1) / 100000, 2)
-                               ELSE NULL END
-     WHERE mf_universe_id = $2`,
-    [latest ? latest.nav : null, mfUniverseId]
+     SET current_value = CASE
+       WHEN is_direct AND units IS NOT NULL AND $1::numeric IS NOT NULL
+         THEN ROUND((units * $1) / 100000, 2)
+       WHEN NOT is_direct AND units IS NOT NULL AND $2::numeric IS NOT NULL
+         THEN ROUND((units * $2) / 100000, 2)
+       ELSE NULL END
+     WHERE mf_universe_id = $3`,
+    [latestDirect ? latestDirect.nav : null, latestRegular ? latestRegular.nav : null, mfUniverseId]
   );
 }
 
@@ -1415,7 +1446,8 @@ export async function recomputeAllMfReturns(): Promise<number> {
 
 export async function backfillMfNavs(
   mfUniverseId: number,
-  navs: { navDate: string; nav: number }[]
+  navs: { navDate: string; nav: number }[],
+  isDirect: boolean = true
 ): Promise<number> {
   const client = await pool.connect();
   try {
@@ -1423,9 +1455,9 @@ export async function backfillMfNavs(
     let inserted = 0;
     for (const { navDate, nav } of navs) {
       const { rowCount } = await client.query(
-        `INSERT INTO mf_navs (mf_universe_id, nav_date, nav) VALUES ($1, $2, $3)
-         ON CONFLICT (mf_universe_id, nav_date) DO NOTHING`,
-        [mfUniverseId, navDate, nav]
+        `INSERT INTO mf_navs (mf_universe_id, is_direct, nav_date, nav) VALUES ($1, $2, $3, $4)
+         ON CONFLICT (mf_universe_id, is_direct, nav_date) DO NOTHING`,
+        [mfUniverseId, isDirect, navDate, nav]
       );
       if (rowCount) inserted += rowCount;
     }
