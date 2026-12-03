@@ -81,6 +81,7 @@ import {
   type MfCapSize,
   type MfCategory,
   type MfUniverseInput,
+  type OngoingSipTarget,
   type PendingActionStatus,
 } from "../data.js";
 import { pool } from "../db.js";
@@ -1216,11 +1217,29 @@ apiRouter.get("/investor-profiles/:id/ongoing-sips", async (req, res, next) => {
   }
 });
 
-const createOngoingSipSchema = z.object({
-  mf_holdings_id: z.number().int().positive(),
-  monthly_amount: z.number().positive(),
-  start_date: z.string().trim().min(1),
-});
+// Either mf_holdings_id (attach to an existing holding, the original
+// path) or mf_universe_id + is_direct (start a SIP in a fund she doesn't
+// hold yet -- creates the holding row in the same transaction, see
+// createOngoingSip's comment), never both.
+const createOngoingSipSchema = z
+  .object({
+    mf_holdings_id: z.number().int().positive().optional(),
+    mf_universe_id: z.number().int().positive().optional(),
+    is_direct: z.boolean().optional(),
+    monthly_amount: z.number().positive(),
+    start_date: z.string().trim().min(1),
+    // The broker's actual allocated units, when known -- overrides our
+    // own NAV-estimate (see applyInstallment, data.ts) rather than being
+    // compared against it. Optional: a month without the confirmation
+    // handy still falls back to the estimate, same as before this existed.
+    units_bought: z.number().positive().optional(),
+  })
+  .refine((d) => (d.mf_holdings_id !== undefined) !== (d.mf_universe_id !== undefined), {
+    message: "Provide exactly one of mf_holdings_id or mf_universe_id",
+  })
+  .refine((d) => d.mf_universe_id === undefined || d.is_direct !== undefined, {
+    message: "is_direct is required when mf_universe_id is used",
+  });
 
 // Creates the plan and immediately records its first installment (see
 // applyInstallment, data.ts) -- "set up a SIP" and "record a month" are
@@ -1231,8 +1250,22 @@ apiRouter.post("/investor-profiles/:id/ongoing-sips", async (req, res) => {
     res.status(400).json({ error: parsed.error.flatten() });
     return;
   }
+  const target: OngoingSipTarget =
+    parsed.data.mf_holdings_id !== undefined
+      ? { kind: "existing_holding", mfHoldingsId: parsed.data.mf_holdings_id }
+      : {
+          kind: "new_fund",
+          investorProfileId: Number(req.params.id),
+          mfUniverseId: parsed.data.mf_universe_id!,
+          isDirect: parsed.data.is_direct!,
+        };
   try {
-    const id = await createOngoingSip(parsed.data.mf_holdings_id, parsed.data.monthly_amount, parsed.data.start_date);
+    const id = await createOngoingSip(
+      target,
+      parsed.data.monthly_amount,
+      parsed.data.start_date,
+      parsed.data.units_bought
+    );
     res.json({ ok: true, id });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to create SIP" });
@@ -1241,6 +1274,7 @@ apiRouter.post("/investor-profiles/:id/ongoing-sips", async (req, res) => {
 
 const recordInstallmentSchema = z.object({
   payment_date: z.string().trim().min(1),
+  units_bought: z.number().positive().optional(),
 });
 
 apiRouter.post("/ongoing-sips/:id/installments", async (req, res) => {
@@ -1250,7 +1284,7 @@ apiRouter.post("/ongoing-sips/:id/installments", async (req, res) => {
     return;
   }
   try {
-    await recordSipInstallment(Number(req.params.id), parsed.data.payment_date);
+    await recordSipInstallment(Number(req.params.id), parsed.data.payment_date, parsed.data.units_bought);
     res.json({ ok: true });
   } catch (e) {
     res.status(400).json({ error: e instanceof Error ? e.message : "Failed to record installment" });

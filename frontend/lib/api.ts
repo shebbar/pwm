@@ -1154,17 +1154,35 @@ export async function fetchOngoingSipsForProfile(profileId: number): Promise<Ong
 /** Creates the plan and immediately records its first installment
  *  (same backend call as every later month -- see applyInstallment,
  *  data.ts) -- monthlyAmount is Rs Lakhs, matching mf_holdings.
- *  invested_value, since each installment adds directly onto it. */
+ *  invested_value, since each installment adds directly onto it.
+ *
+ *  `target` is either an existing holding to attach to, or a fund she
+ *  doesn't hold yet -- the backend creates that holding (0/null units
+ *  and invested_value) in the same transaction rather than requiring a
+ *  separate "add it as a holding first" step. */
+export type OngoingSipTarget =
+  | { kind: "existing_holding"; mfHoldingsId: number }
+  | { kind: "new_fund"; mfUniverseId: number; isDirect: boolean };
+
 export async function createOngoingSip(
   profileId: number,
-  mfHoldingsId: number,
+  target: OngoingSipTarget,
   monthlyAmount: number,
-  startDate: string
+  startDate: string,
+  unitsBought?: number | null
 ): Promise<void> {
+  const body = {
+    ...(target.kind === "existing_holding"
+      ? { mf_holdings_id: target.mfHoldingsId }
+      : { mf_universe_id: target.mfUniverseId, is_direct: target.isDirect }),
+    monthly_amount: monthlyAmount,
+    start_date: startDate,
+    ...(unitsBought ? { units_bought: unitsBought } : {}),
+  };
   const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/ongoing-sips`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mf_holdings_id: mfHoldingsId, monthly_amount: monthlyAmount, start_date: startDate }),
+    body: JSON.stringify(body),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -1172,11 +1190,15 @@ export async function createOngoingSip(
   }
 }
 
-export async function recordSipInstallment(ongoingSipId: number, paymentDate: string): Promise<void> {
+export async function recordSipInstallment(
+  ongoingSipId: number,
+  paymentDate: string,
+  unitsBought?: number | null
+): Promise<void> {
   const res = await fetch(`${apiBase()}/api/ongoing-sips/${ongoingSipId}/installments`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ payment_date: paymentDate }),
+    body: JSON.stringify({ payment_date: paymentDate, ...(unitsBought ? { units_bought: unitsBought } : {}) }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
