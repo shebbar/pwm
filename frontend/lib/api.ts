@@ -188,6 +188,67 @@ export async function streamChatMessage(
   return usage;
 }
 
+/** Consumes the /api/mf-chat SSE stream -- same event protocol as
+ *  streamChatMessage, but one-shot: no history param, since every call to
+ *  the MF agent (E9's "Ask Agent" buttons) is a fresh, independent
+ *  interpretation, not a turn in an ongoing conversation. */
+export async function streamMfAgentMessage(
+  message: string,
+  onDelta: (text: string) => void,
+  onToolEvent?: (event: ToolEvent) => void
+): Promise<ChatUsage> {
+  const res = await fetch(`${apiBase()}/api/mf-chat`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ message }),
+  });
+  if (!res.ok || !res.body) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(
+      typeof err?.error === "string" ? err.error : `MF chat failed (${res.status})`
+    );
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let usage: ChatUsage | null = null;
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let sepIndex;
+    while ((sepIndex = buffer.indexOf("\n\n")) !== -1) {
+      const rawEvent = buffer.slice(0, sepIndex);
+      buffer = buffer.slice(sepIndex + 2);
+
+      const eventMatch = rawEvent.match(/^event: (.+)$/m);
+      const dataMatch = rawEvent.match(/^data: (.+)$/m);
+      if (!dataMatch) continue;
+
+      const event = eventMatch?.[1] ?? "message";
+      const data = JSON.parse(dataMatch[1]);
+
+      if (event === "delta") {
+        onDelta(data.text as string);
+      } else if (event === "tool_call") {
+        onToolEvent?.({ name: data.name, phase: "call", data: data.input });
+      } else if (event === "tool_result") {
+        onToolEvent?.({ name: data.name, phase: "result", data: data.output });
+      } else if (event === "done") {
+        usage = data as ChatUsage;
+      } else if (event === "error") {
+        throw new Error(data.message ?? "MF chat stream error");
+      }
+    }
+  }
+
+  if (!usage) throw new Error("Stream ended without a completion event");
+  return usage;
+}
+
 export type LlmModel = {
   id: string;
   label: string;

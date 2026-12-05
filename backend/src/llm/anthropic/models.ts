@@ -19,8 +19,14 @@ const MODEL_MAX_TOKENS: Record<string, number> = {
   // round trip (system prompt + tools + a what-if question, then a real
   // tool_result) rather than assumed from the 4.5 value: the second turn
   // used 290/1024 tokens (183 of them thinking) and still produced
-  // non-empty final text, comfortable headroom, no truncation.
-  "claude-haiku-5-5": 1024,
+  // non-empty final text, comfortable headroom, no truncation. That test
+  // only covered a single-tool-call turn though -- re-tested 2026-12-04
+  // against the MF agent's bigger job (synthesizing 4 tool-call outputs
+  // into one reply): 1024 genuinely truncated mid-sentence on 2 separate
+  // real runs. 4096 (same value that already fixed the Sonnet case above)
+  // completed cleanly in the same real test, ~2079/4096 tokens used --
+  // comfortable headroom, not just barely fitting.
+  "claude-haiku-5-5": 4096,
 };
 
 export function getMaxTokensForModel(modelId: string): number {

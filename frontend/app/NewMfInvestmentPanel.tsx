@@ -34,6 +34,7 @@ import {
   type MfUniverseFund,
   type PortfolioReturnSummary,
   type RiskAppetiteFigures,
+  streamMfAgentMessage,
 } from "@/lib/api";
 
 function formatLakhs(n: number): string {
@@ -494,6 +495,68 @@ function FdOptionsTable({ rows }: { rows: FdOptionRow[] }) {
   );
 }
 
+// One-shot "Ask Agent" (E9, mfAgents branch) -- no conversation history,
+// every click is a fresh call to /mf-chat via streamMfAgentMessage.
+// buildMessage is called fresh on each click so it always reflects the
+// current profile/selection, not whatever it was when the button mounted.
+// A hook, not a single combined component, because the two call sites need
+// the button and its response in different places (button 1 needs the
+// response below a separate block, not right under the button).
+type AskAgentState =
+  | { status: "idle" }
+  | { status: "streaming"; reply: string }
+  | { status: "done"; reply: string }
+  | { status: "error"; message: string };
+
+function useAskAgent() {
+  const [state, setState] = useState<AskAgentState>({ status: "idle" });
+
+  async function ask(message: string) {
+    setState({ status: "streaming", reply: "" });
+    try {
+      await streamMfAgentMessage(message, (delta) => {
+        setState((s) => ({ status: "streaming", reply: (s.status === "streaming" ? s.reply : "") + delta }));
+      });
+      setState((s) => ({ status: "done", reply: s.status === "streaming" ? s.reply : "" }));
+    } catch (e) {
+      setState({ status: "error", message: e instanceof Error ? e.message : "Ask Agent failed" });
+    }
+  }
+
+  return { state, ask };
+}
+
+function AskAgentReply({ state }: { state: AskAgentState }) {
+  if (state.status === "idle") return null;
+  if (state.status === "error") {
+    return <p className="mt-2 text-xs text-red-700 dark:text-red-400">{state.message}</p>;
+  }
+  return (
+    <p className="mt-2 whitespace-pre-wrap rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-xs text-zinc-700 dark:border-zinc-800 dark:bg-zinc-900/50 dark:text-zinc-300">
+      {state.reply || "…"}
+    </p>
+  );
+}
+
+// Self-contained button + its own reply directly below -- for a call site
+// that doesn't need to place the response anywhere else.
+function AskAgentButton({ label, buildMessage }: { label: string; buildMessage: () => string }) {
+  const { state, ask } = useAskAgent();
+  return (
+    <div className="mt-2">
+      <button
+        type="button"
+        disabled={state.status === "streaming"}
+        onClick={() => void ask(buildMessage())}
+        className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-900"
+      >
+        {state.status === "streaming" ? "Asking…" : label}
+      </button>
+      <AskAgentReply state={state} />
+    </div>
+  );
+}
+
 export default function NewMfInvestmentPanel() {
   const [profiles, setProfiles] = useState<InvestorProfile[]>([]);
   const [bands, setBands] = useState<DurationBand[]>([]);
@@ -549,6 +612,7 @@ export default function NewMfInvestmentPanel() {
   } | null>(null);
   const [analyzingPortfolio, setAnalyzingPortfolio] = useState(false);
   const [portfolioAnalysisError, setPortfolioAnalysisError] = useState<string | null>(null);
+  const portfolioAskAgent = useAskAgent();
 
   useEffect(() => {
     Promise.all([
@@ -1170,9 +1234,19 @@ export default function NewMfInvestmentPanel() {
                     <p className="text-sm text-zinc-700 dark:text-zinc-300">
                       Based on your {RISK_LABELS[riskAppetiteKey]} risk appetite and duration of{" "}
                       {selectedBand.label}, <span className="font-semibold">{categoryNames}</span> funds
-                      are structured to fit your investment profile. Have questions about these
-                      categories? Ask in the chat below.
+                      are structured to fit your investment profile.
                     </p>
+                    {profileId !== "" && (
+                      <AskAgentButton
+                        label="Ask Agent about these categories"
+                        buildMessage={() =>
+                          `For investor_profile_id=${profileId}, with a ${RISK_LABELS[riskAppetiteKey]} risk appetite ` +
+                          `and an investment duration of ${selectedBand.label}, the qualifying mutual fund categories ` +
+                          `are: ${categoryNames}. Call list_mf_universe to see the actual funds in these categories ` +
+                          `(filter to these categories yourself), then explain what these categories and funds mean.`
+                        }
+                      />
+                    )}
                     {categories.map((c) => (
                       <MfCategoryFundList key={c} category={c} funds={mfUniverse} heldFundIds={heldFundIds} />
                     ))}
@@ -1191,14 +1265,32 @@ export default function NewMfInvestmentPanel() {
           <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-50">Further Actions</h2>
 
           <div className="mt-4">
-            <button
-              type="button"
-              disabled={analyzingPortfolio}
-              onClick={() => void handleAnalyzePortfolio()}
-              className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-900"
-            >
-              {analyzingPortfolio ? "Analyzing…" : "Analyse my Portfolio"}
-            </button>
+            <div className="flex flex-wrap gap-3">
+              <button
+                type="button"
+                disabled={analyzingPortfolio}
+                onClick={() => void handleAnalyzePortfolio()}
+                className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-900"
+              >
+                {analyzingPortfolio ? "Analyzing…" : "Analyse my Portfolio"}
+              </button>
+              {portfolioAnalysis && (
+                <button
+                  type="button"
+                  disabled={portfolioAskAgent.state.status === "streaming"}
+                  onClick={() =>
+                    void portfolioAskAgent.ask(
+                      `Interpret the portfolio analysis results for investor_profile_id=${profileId}. Call ` +
+                        `analyze_portfolio_return, analyze_category_breakdown, analyze_direct_vs_regular, and ` +
+                        `analyze_benchmark_comparison to see the actual numbers, then explain what they mean.`
+                    )
+                  }
+                  className="rounded-lg border border-zinc-300 px-3 py-1.5 text-xs font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-900"
+                >
+                  {portfolioAskAgent.state.status === "streaming" ? "Asking…" : "Ask Agent to interpret"}
+                </button>
+              )}
+            </div>
 
             {portfolioAnalysisError && (
               <p className="mt-2 text-xs text-red-700 dark:text-red-400">{portfolioAnalysisError}</p>
@@ -1241,13 +1333,13 @@ export default function NewMfInvestmentPanel() {
                   .
                 </p>
                 <p className="text-zinc-500 dark:text-zinc-400">
-                  Have questions about these results? Ask in the chat below. For the full per-fund
-                  breakdown, see{" "}
+                  For the full per-fund breakdown, see{" "}
                   <Link href="/profile" className="underline">
                     your Profile page
                   </Link>
                   .
                 </p>
+                <AskAgentReply state={portfolioAskAgent.state} />
               </div>
             )}
           </div>

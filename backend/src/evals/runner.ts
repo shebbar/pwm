@@ -1,5 +1,5 @@
 import { activateLlmModel, listLlmModels, type LlmModelRow } from "../data.js";
-import { runAgent } from "../agent.js";
+import { runAgent, runMfAgent } from "../agent.js";
 import { estimateCostUsd } from "../llm/registry.js";
 import type { CaseAggregate, EvalCase, EvalCategory, ModelReport } from "./types.js";
 
@@ -26,7 +26,8 @@ type RunOutcome = {
 async function runCaseOnce(c: EvalCase): Promise<RunOutcome> {
   const start = Date.now();
   try {
-    const result = await runAgent(c.message, [], () => {});
+    const result =
+      c.agent === "mf" ? await runMfAgent(c.message, () => {}) : await runAgent(c.message, [], () => {});
     const { pass, detail } = c.check(result.toolCalls, result.reply);
     return { pass, detail, inputTokens: result.inputTokens, outputTokens: result.outputTokens, latencyMs: Date.now() - start };
   } catch (err) {

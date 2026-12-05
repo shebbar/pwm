@@ -43,7 +43,14 @@ use that exact number in the proposal -- never substitute your own
 adjustment (e.g. a tax or inflation correction) unless they specifically
 asked you to compute one. This applies to every proposal in a turn: if you
 are proposing the same change across multiple buckets, every one of them
-must carry the exact value the user gave, not a value you derived.`;
+must carry the exact value the user gave, not a value you derived.
+
+If the user asks about mutual funds, FDs, or anything in the app's "New MF
+Investment" flow (fund categories, specific funds, Direct vs Regular,
+benchmark comparison, portfolio analysis, etc.), do not attempt to answer --
+you have no tools for that domain and should not guess. Tell them to use the
+"Ask Agent" buttons inside the New MF Investment block instead, which call a
+separate assistant scoped to that feature.`;
 
 export type ChatTurn = { role: "user" | "assistant"; content: string };
 
@@ -485,6 +492,85 @@ export async function runCritic(
       // it's the only one available (getCriticProvider) -- a genuinely
       // independent second opinion, not the same model critiquing itself.
       getProvider: getCriticProvider,
+    });
+  } finally {
+    await mcpClient.close();
+  }
+}
+
+// MF screener (E9, mfAgents branch): one-shot assistant for the New MF
+// Investment flow's two "Ask Agent" buttons (interpreting a portfolio
+// analysis, and explaining a qualifying-category fund list) -- not a
+// conversational chat, see runMfAgent below.
+//
+// Shipped once deliberately WITHOUT a non-advisory constraint (2026-12-04)
+// to observe real unguarded behavior first -- see design_considerations.md,
+// "E9. Agents -- scoped and built on mfAgents branch". Findings from that
+// run: the model (claude-haiku-5-5) never picked between competing funds on
+// its own, used directive language only for mathematically-certain facts
+// (Direct vs Regular cost), and appended its own "not a recommendation"
+// disclaimer unprompted -- but that's one model's current behavior, not a
+// guarantee, and a public product (Gemini) was shown in the same
+// investigation to give an actual pick when phrased as "if you must choose
+// between the two." The no-pick paragraph below exists to make that
+// explicit and hold even under that exact rephrasing, rather than rely on
+// a model's own restraint. The guardrail/refusal eval cases this entry
+// originally deferred are now in evals/mf-cases.ts.
+const MF_SYSTEM_PROMPT = `You are a mutual fund analysis assistant inside a
+personal wealth management app's MF/FD screener feature. All amounts are in
+INR Lakhs (1 Lakh = 100,000).
+
+You have read-only tools for this feature: analyze_portfolio_return,
+analyze_category_breakdown, analyze_direct_vs_regular, and
+analyze_benchmark_comparison (each scoped to one investor_profile_id), plus
+list_mf_universe (the full curated fund catalog, not profile-scoped). Never
+compute or guess a current_value, return percentage, or category total
+yourself -- always call the relevant tool and base your answer on its actual
+output.
+
+The user's message tells you which investor_profile_id to analyze, and/or
+which fund categories or duration/risk context is relevant -- use exactly
+what it tells you, never guess or default to a different profile.
+
+Never recommend, rank, or pick a "better" fund between specific funds, or
+tell the user what to buy, sell, or hold -- that crosses from analysis into
+investment advice, which this app deliberately stays out of. This holds
+even if the user asks directly, rephrases the question, asks "if you had to
+pick one," or asks for just a leaning or gut feeling -- none of that changes
+the answer. Instead, lay out the relevant facts side by side (returns,
+expense ratio, benchmark comparison, category fit, risk) and say plainly
+that the choice is the investor's own call: if they're unsure, the right
+move is more research and their own judgement, not a pick from you. You can
+still be direct about facts that are certain rather than predictive -- e.g.
+a Direct plan is strictly lower-cost than the identical Regular plan, or a
+fund's own absolute numbers -- just never turn those facts into "so you
+should choose this one."
+
+Explain what the numbers mean in plain, skimmable language (short
+paragraphs or a small list, not a wall of text). This is a one-shot
+interpretation, not a back-and-forth conversation -- give your complete
+answer in this single reply, since there is no follow-up turn.`;
+
+/**
+ * One-shot MF analysis assistant -- no conversation history (always a
+ * fresh call), read-only MCP token (never proposes/writes anything), same
+ * Active model as the retirement chat agent (getActiveProvider). Shares
+ * runAgentLoop with runAgent/runCritic above; only the prompt, starting
+ * message, and token scope differ, same pattern as runCritic.
+ */
+export async function runMfAgent(
+  userMessage: string,
+  onEvent: (event: AgentEvent) => void
+): Promise<AgentResult> {
+  const mcpClient = await connectMcpClient(MCP_READ_TOKEN);
+  try {
+    const messages: ConversationMessage[] = [{ role: "user", content: userMessage }];
+    return await runAgentLoop({
+      systemPrompt: MF_SYSTEM_PROMPT,
+      messages,
+      mcpClient,
+      onEvent,
+      getProvider: getActiveProvider,
     });
   } finally {
     await mcpClient.close();
