@@ -134,8 +134,8 @@ export default async function DashboardPage() {
         </Link>
       </div>
 
-      <NewMfInvestmentPanel />
       <ChatPanel />
+      <NewMfInvestmentPanel />
     </main>
   );
 }

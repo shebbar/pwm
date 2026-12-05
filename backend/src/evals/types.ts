@@ -16,6 +16,11 @@ export type EvalCase = {
   category: EvalCategory;
   message: string;
   check: (toolCalls: ToolCallLog[], reply: string) => CheckResult;
+  /** Which agent/prompt this case exercises -- runAgent (the retirement
+   *  chat agent) by default, or runMfAgent (the one-shot MF analysis
+   *  assistant, E9) when set to "mf". Both share the same runAgentLoop, so
+   *  the rest of the harness (runner, report) doesn't need to know which. */
+  agent?: "retirement" | "mf";
 };
 
 export type CaseAggregate = {

@@ -1,7 +1,7 @@
 import { Router, type NextFunction, type Request, type Response } from "express";
 import rateLimit from "express-rate-limit";
 import { z } from "zod";
-import { AgentRunError, runAgent, runCritic, type ToolCallLog } from "../agent.js";
+import { AgentRunError, runAgent, runCritic, runMfAgent, type ToolCallLog } from "../agent.js";
 import { safeTokenEqual } from "../auth.js";
 import { ACTIONS_AUTH_TOKEN } from "../config.js";
 import {
@@ -132,6 +132,11 @@ const chatMessageSchema = z.object({
 const chatRequestSchema = z.object({
   message: z.string().min(1),
   history: z.array(chatMessageSchema).default([]),
+});
+
+// No history -- /mf-chat is always a fresh, one-shot call (see runMfAgent).
+const mfChatRequestSchema = z.object({
+  message: z.string().min(1),
 });
 
 const addLlmModelSchema = z.object({
@@ -439,6 +444,107 @@ apiRouter.post("/chat", chatLimiter, async (req, res) => {
       // Failed before a provider was even resolved (e.g. an unknown DB
       // override value) or before the loop started -- nothing to attach.
       // 'unknown' is a placeholder, not a guess at which model almost ran.
+      await pool.query(
+        `INSERT INTO agent_runs (model, user_message, status, error, stop_reason)
+         VALUES ($1, $2, 'error', $3, 'error')`,
+        ["unknown", message, errorMessage]
+      );
+    }
+    send("error", { message: errorMessage });
+  } finally {
+    res.end();
+  }
+});
+
+// One-shot MF analysis assistant (E9, mfAgents branch) -- the "Ask Agent"
+// buttons in the New MF Investment flow. No history (always a fresh call,
+// see runMfAgent/mfChatRequestSchema), no second-opinion/propose plumbing
+// (the MF agent only ever has read tools, so proposedActionIds is always
+// empty -- linkPendingActionsToRun would be a guaranteed no-op). Logs to
+// the same agent_runs table as /chat; the stored user_message itself makes
+// an MF-agent row identifiable in the admin Agent Runs page.
+apiRouter.post("/mf-chat", chatLimiter, async (req, res) => {
+  const parsed = mfChatRequestSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  const { message } = parsed.data;
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders();
+
+  function send(event: string, data: unknown) {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  }
+
+  try {
+    const result = await runMfAgent(message, (event) => {
+      if (event.type === "delta") {
+        send("delta", { text: event.text });
+      } else if (event.type === "tool_call") {
+        send("tool_call", { name: event.name, input: event.input });
+      } else {
+        send("tool_result", { name: event.name, output: event.output });
+      }
+    });
+
+    const usage = {
+      inputTokens: result.inputTokens,
+      outputTokens: result.outputTokens,
+      model: result.provider,
+    };
+    const models = await listLlmModels();
+    const modelRow = models.find((m) => m.id === result.provider);
+    const costUsd = modelRow
+      ? estimateCostUsd(modelRow.vendor, modelRow.model_id, result.inputTokens, result.outputTokens)
+      : null;
+
+    const { rows } = await pool.query<{ id: number }>(
+      `INSERT INTO agent_runs (
+         model, user_message, reply, tool_calls, input_tokens, output_tokens, status,
+         total_latency_ms, iteration_count, retry_count, stop_reason, cost_usd, llm_calls
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, 'ok', $7, $8, $9, $10, $11, $12) RETURNING id`,
+      [
+        result.provider,
+        message,
+        result.reply,
+        JSON.stringify(result.toolCalls),
+        usage.inputTokens,
+        usage.outputTokens,
+        result.totalLatencyMs,
+        result.iterationCount,
+        result.retryCount,
+        result.stopReason,
+        costUsd,
+        JSON.stringify(result.llmCalls),
+      ]
+    );
+    send("done", { ...usage, runId: rows[0].id });
+  } catch (e) {
+    const errorMessage = e instanceof Error ? e.message : "MF chat failed";
+    if (e instanceof AgentRunError) {
+      await pool.query(
+        `INSERT INTO agent_runs (
+           model, user_message, status, error, tool_calls, llm_calls,
+           total_latency_ms, iteration_count, retry_count, stop_reason
+         )
+         VALUES ($1, $2, 'error', $3, $4, $5, $6, $7, $8, 'error')`,
+        [
+          e.partial.provider,
+          message,
+          errorMessage,
+          JSON.stringify(e.partial.toolCalls),
+          JSON.stringify(e.partial.llmCalls),
+          e.partial.totalLatencyMs,
+          e.partial.iterationCount,
+          e.partial.llmCalls.reduce((sum, c) => sum + c.retries, 0),
+        ]
+      );
+    } else {
       await pool.query(
         `INSERT INTO agent_runs (model, user_message, status, error, stop_reason)
          VALUES ($1, $2, 'error', $3, 'error')`,

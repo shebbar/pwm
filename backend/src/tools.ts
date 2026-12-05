@@ -2,6 +2,7 @@ import { z } from "zod";
 import {
   addExpense,
   insertPendingAction,
+  listMfUniverse,
   loadFlows,
   loadInvestmentBuckets,
   loadLumpSumInflows,
@@ -20,6 +21,12 @@ import {
   type SwpPlanRow,
   type YearPoint,
 } from "./projection.js";
+import {
+  analyzeBenchmarkComparison,
+  analyzeCategoryBreakdown,
+  analyzeDirectVsRegular,
+  analyzePortfolioReturn,
+} from "./portfolio-analysis.js";
 
 /**
  * The typed tool layer an agent (or an MCP server) calls instead of talking
@@ -456,6 +463,70 @@ const proposeAddExpenseTool = {
   },
 } satisfies Tool;
 
+// --- MF screener (E9, mfAgents branch): read-only tools for the two
+// one-shot "Ask Agent" entry points in the New MF Investment flow. Thin
+// wrappers over portfolio-analysis.ts's existing functions -- the agent
+// never computes a current_value, return %, or category total itself,
+// same "always call the tool" discipline as the retirement tools above.
+// kind: "read" like get_portfolio/get_buckets/get_expenses, so these are
+// visible under MCP_READ_TOKEN alongside those -- there's no per-tool
+// scope narrower than "read", only kind-based gating (mcp-server.ts), so
+// the MF agent technically sees the retirement read tools too. Harmless
+// (read-only, same app) and MF_SYSTEM_PROMPT only ever directs it to
+// these 5 for its two actual jobs.
+const investorProfileIdInput = z.object({
+  investor_profile_id: z.number().int().positive(),
+});
+
+const analyzePortfolioReturnTool = {
+  name: "analyze_portfolio_return",
+  description:
+    "This investor profile's total invested value, total current value, absolute return, and proxy annualized return across all MF holdings. Amounts in Rs Lakhs.",
+  kind: "read",
+  inputSchema: investorProfileIdInput,
+  handler: async ({ investor_profile_id }: z.infer<typeof investorProfileIdInput>) =>
+    analyzePortfolioReturn(investor_profile_id),
+} satisfies Tool;
+
+const analyzeCategoryBreakdownTool = {
+  name: "analyze_category_breakdown",
+  description:
+    "This investor profile's MF holdings broken down by category (equity/fixed_income/hybrid): current value and % of total for each, by current value not invested value.",
+  kind: "read",
+  inputSchema: investorProfileIdInput,
+  handler: async ({ investor_profile_id }: z.infer<typeof investorProfileIdInput>) =>
+    analyzeCategoryBreakdown(investor_profile_id),
+} satisfies Tool;
+
+const analyzeDirectVsRegularTool = {
+  name: "analyze_direct_vs_regular",
+  description:
+    "How many of this investor profile's MF holdings are Direct vs Regular plans, and the current value held in each -- Direct and Regular hold the identical underlying portfolio, Direct's lower expense ratio just means a lower-cost way to hold the same thing.",
+  kind: "read",
+  inputSchema: investorProfileIdInput,
+  handler: async ({ investor_profile_id }: z.infer<typeof investorProfileIdInput>) =>
+    analyzeDirectVsRegular(investor_profile_id),
+} satisfies Tool;
+
+const analyzeBenchmarkComparisonTool = {
+  name: "analyze_benchmark_comparison",
+  description:
+    "Every MF holding's 3yr CAGR compared against a category-appropriate benchmark (equity: matched cap_size index fund; fixed_income: top FD rate for the fund's tenure; hybrid: blended equity index + FD rate), split into beating/lagging lists with each fund's name, delta, and current value, plus how many holdings were excluded (missing data) from the comparison.",
+  kind: "read",
+  inputSchema: investorProfileIdInput,
+  handler: async ({ investor_profile_id }: z.infer<typeof investorProfileIdInput>) =>
+    analyzeBenchmarkComparison(investor_profile_id),
+} satisfies Tool;
+
+const listMfUniverseTool = {
+  name: "list_mf_universe",
+  description:
+    "The full curated MF catalog (not scoped to any investor profile): every fund's name, AMC, category, sub_category, cap_size, expense ratio, and trailing return columns (1mo/6mo/1yr/3yr/5yr). Filter by category/sub_category yourself based on what the user's message tells you is relevant.",
+  kind: "read",
+  inputSchema: emptyInput,
+  handler: async () => listMfUniverse(),
+} satisfies Tool;
+
 export const tools: Tool[] = [
   getPortfolioTool,
   getBucketsTool,
@@ -465,6 +536,11 @@ export const tools: Tool[] = [
   addExpenseTool,
   proposeUpdateAssumptionTool,
   proposeAddExpenseTool,
+  analyzePortfolioReturnTool,
+  analyzeCategoryBreakdownTool,
+  analyzeDirectVsRegularTool,
+  analyzeBenchmarkComparisonTool,
+  listMfUniverseTool,
 ];
 
 export function getTool(name: string): Tool | undefined {

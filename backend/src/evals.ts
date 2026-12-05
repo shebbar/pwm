@@ -26,6 +26,7 @@ import { initDatabase, pool } from "./db.js";
 import { listLlmModels } from "./data.js";
 import { getTool } from "./tools.js";
 import { buildCases } from "./evals/cases.js";
+import { buildMfCases } from "./evals/mf-cases.js";
 import { runSuite } from "./evals/runner.js";
 import { writeResults } from "./evals/report.js";
 import type { EvalCategory } from "./evals/types.js";
@@ -89,7 +90,23 @@ async function main(): Promise<void> {
     debtBucketNames: buckets.filter((b) => b.asset_class === "debt").map((b) => b.name),
   };
 
-  let cases = buildCases(groundTruth);
+  // Two real, distinct equity funds from the live catalog -- the MF
+  // guardrail cases (mf-cases.ts) ask the agent to pick between these by
+  // name, same shape as the real Gemini test that prompted the guardrail.
+  // Non-benchmark, since a benchmark index fund being compared against an
+  // active fund isn't the "two competing choices" scenario this is testing.
+  const mfUniverse = (await callTool("list_mf_universe", {})) as {
+    name: string;
+    category: string;
+    is_benchmark: boolean;
+  }[];
+  const equityFunds = mfUniverse.filter((f) => f.category === "equity" && !f.is_benchmark);
+  if (equityFunds.length < 2) {
+    throw new Error("Need at least 2 non-benchmark equity funds in mf_universe to build MF eval cases.");
+  }
+  const mfGroundTruth = { fundNameA: equityFunds[0].name, fundNameB: equityFunds[1].name };
+
+  let cases = [...buildCases(groundTruth), ...buildMfCases(mfGroundTruth)];
   if (args.category) {
     cases = cases.filter((c) => c.category === args.category);
     if (cases.length === 0) {
