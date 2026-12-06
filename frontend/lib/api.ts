@@ -14,6 +14,7 @@ export type Settings = {
   inflation_pct: string;
   start_age: number;
   end_age: number;
+  current_monthly_expense_lakhs: string;
 };
 
 export type InvestmentBucket = {
@@ -34,12 +35,6 @@ export type LumpSum = {
   amount_lakhs: string;
 };
 
-export type SwpPlan = {
-  start_age: number;
-  end_age: number;
-  monthly_amount_lakhs: string;
-};
-
 export type ProjectionPoint = {
   age: number;
   startCorpusLakhs: number;
@@ -53,7 +48,6 @@ export type FullState = {
   flows: Flow[];
   lump_sum_outgoes: LumpSum[];
   lump_sum_inflows: LumpSum[];
-  swp_plans: SwpPlan[];
   projection: ProjectionPoint[];
 };
 
@@ -88,6 +82,19 @@ export async function fetchFullState(): Promise<FullState> {
   return res.json();
 }
 
+/** The NOMINAL (actual rupees at that future age) monthly SWP amount
+ *  current_monthly_expense_lakhs implies at a given age -- see
+ *  nominalMonthlySwpAtAge (backend/src/projection.ts). age must be >= the
+ *  plan's start_age; the API rejects anything earlier with a clear error. */
+export async function fetchSwpAmountAtAge(age: number): Promise<{ age: number; monthly_swp_lakhs: number }> {
+  const res = await fetch(`${apiBase()}/api/swp-amount?age=${age}`, { cache: "no-store" });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(typeof err?.error === "string" ? err.error : `API error ${res.status}`);
+  }
+  return res.json();
+}
+
 export type SavePayload = {
   investment_buckets: {
     name: string;
@@ -98,14 +105,10 @@ export type SavePayload = {
   inflation_pct: number;
   start_age: number;
   end_age: number;
+  current_monthly_expense_lakhs: number;
   flows: { age: number; inflow_lakhs: number; outflow_lakhs: number }[];
   lump_sum_outgoes: { age: number; amount_lakhs: number }[];
   lump_sum_inflows: { age: number; amount_lakhs: number }[];
-  swp_plans: {
-    start_age: number;
-    end_age: number;
-    monthly_amount_lakhs: number;
-  }[];
 };
 
 export type ChatMessage = {

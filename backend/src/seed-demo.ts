@@ -4,7 +4,7 @@
  * data. Run manually: npm run seed:demo (backend/).
  *
  * Wipes and replaces the portfolio tables (buckets/flows/lump
- * sums/SWP/settings) -- NOT agent_runs or llm_models, which are operational
+ * sums/settings) -- NOT agent_runs or llm_models, which are operational
  * history/config rather than "your financial plan". Refuses to run against
  * a production database as a guard against wiping a real deployment by
  * mistake; this is meant for a fresh local/demo DB.
@@ -25,15 +25,14 @@ async function main(): Promise<void> {
   try {
     await client.query("BEGIN");
 
-    await client.query("DELETE FROM swp_plans");
     await client.query("DELETE FROM lump_sum_inflows");
     await client.query("DELETE FROM lump_sum_outgoes");
     await client.query("DELETE FROM annual_flows");
     await client.query("DELETE FROM investment_buckets");
 
     await client.query(
-      `UPDATE app_settings SET inflation_pct = $1, start_age = $2, end_age = $3, updated_at = NOW() WHERE id = 1`,
-      [5, 55, 90]
+      `UPDATE app_settings SET inflation_pct = $1, start_age = $2, end_age = $3, current_monthly_expense_lakhs = $4, updated_at = NOW() WHERE id = 1`,
+      [5, 55, 90, 1]
     );
 
     // Two buckets each for equity and debt -- deliberately, so evals that
@@ -65,12 +64,6 @@ async function main(): Promise<void> {
       [65, 15]
     );
 
-    // A flat monthly withdrawal for the whole retirement horizon.
-    await client.query(
-      `INSERT INTO swp_plans (start_age, end_age, monthly_amount_lakhs) VALUES ($1, $2, $3)`,
-      [55, 90, 1]
-    );
-
     await client.query("COMMIT");
   } catch (err) {
     await client.query("ROLLBACK");
@@ -80,7 +73,7 @@ async function main(): Promise<void> {
   }
 
   console.log(
-    "Seeded demo portfolio: 5 buckets (2 equity, 2 debt, 1 cash), a lump sum inflow/outgo, and an SWP plan, ages 55-90."
+    "Seeded demo portfolio: 5 buckets (2 equity, 2 debt, 1 cash), a lump sum inflow/outgo, and a 1L/month current_monthly_expense_lakhs (the real withdrawal driver, see expenseDerivedSwp)."
   );
   await pool.end();
 }

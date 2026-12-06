@@ -1,11 +1,13 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { CollapsibleSection } from "@/components/CollapsibleSection";
 import {
   activateCriticLlmModel,
   activateLlmModel,
   addLlmModel,
   fetchFullState,
+  fetchSwpAmountAtAge,
   fetchLlmModels,
   removeLlmModel,
   saveSettings,
@@ -14,7 +16,6 @@ import {
   type LlmModel,
   type LumpSum,
   type SavePayload,
-  type SwpPlan,
 } from "@/lib/api";
 
 type AssetClass = "equity" | "debt" | "cash";
@@ -47,20 +48,6 @@ function lumpsToRows(lumps: LumpSum[]): LumpRow[] {
   }));
 }
 
-type SwpRow = {
-  startAge: number;
-  endAge: number;
-  monthly: string;
-};
-
-function swpToRows(plans: SwpPlan[]): SwpRow[] {
-  return plans.map((p) => ({
-    startAge: p.start_age,
-    endAge: p.end_age,
-    monthly: String(Number(p.monthly_amount_lakhs)),
-  }));
-}
-
 export function AdminForm() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -72,12 +59,15 @@ export function AdminForm() {
   const [savingBuckets, setSavingBuckets] = useState(false);
   const [startAge, setStartAge] = useState("51");
   const [endAge, setEndAge] = useState("90");
+  const [currentMonthlyExpense, setCurrentMonthlyExpense] = useState("0");
+  const [swpCheckAge, setSwpCheckAge] = useState("");
+  const [swpCheckResult, setSwpCheckResult] = useState<number | null>(null);
+  const [swpCheckLoading, setSwpCheckLoading] = useState(false);
+  const [swpCheckError, setSwpCheckError] = useState<string | null>(null);
   const [lumpOutRows, setLumpOutRows] = useState<LumpRow[]>([]);
   const [lumpInRows, setLumpInRows] = useState<LumpRow[]>([]);
-  const [swpRows, setSwpRows] = useState<SwpRow[]>([]);
   const [savingLumpOuts, setSavingLumpOuts] = useState(false);
   const [savingLumpIns, setSavingLumpIns] = useState(false);
-  const [savingSwp, setSavingSwp] = useState(false);
 
   const [llmModels, setLlmModels] = useState<LlmModel[]>([]);
   const [availableVendors, setAvailableVendors] = useState<string[]>([]);
@@ -101,9 +91,9 @@ export function AdminForm() {
     setInflation(String(Number(s.settings.inflation_pct)));
     setStartAge(String(s.settings.start_age));
     setEndAge(String(s.settings.end_age));
+    setCurrentMonthlyExpense(String(Number(s.settings.current_monthly_expense_lakhs)));
     setLumpOutRows(lumpsToRows(s.lump_sum_outgoes ?? []));
     setLumpInRows(lumpsToRows(s.lump_sum_inflows ?? []));
-    setSwpRows(swpToRows(s.swp_plans ?? []));
   }, []);
 
   useEffect(() => {
@@ -215,26 +205,11 @@ export function AdminForm() {
       }))
       .filter((l) => !Number.isNaN(l.age) && l.age >= sa && l.age <= ea);
 
-  const mapSwpRows = (plans: SwpRow[]) =>
-    plans
-      .map((row) => ({
-        start_age: Number(row.startAge),
-        end_age: Number(row.endAge),
-        monthly_amount_lakhs: Number(row.monthly) || 0,
-      }))
-      .filter(
-        (p) =>
-          !Number.isNaN(p.start_age) &&
-          !Number.isNaN(p.end_age) &&
-          p.start_age <= p.end_age
-      );
-
   const buildPayload = useCallback(
     (
       bucketOverride?: BucketRow[],
       lumpOutOverride?: LumpRow[],
-      lumpInOverride?: LumpRow[],
-      swpOverride?: SwpRow[]
+      lumpInOverride?: LumpRow[]
     ): SavePayload => {
       const sa = Number(startAge);
       const ea = Number(endAge);
@@ -247,13 +222,13 @@ export function AdminForm() {
         inflation_pct: Number(inflation) || 0,
         start_age: sa,
         end_age: ea,
+        current_monthly_expense_lakhs: Number(currentMonthlyExpense) || 0,
         flows: [],
         lump_sum_outgoes: mapLumpRows(lumpOutOverride ?? lumpOutRows, sa, ea),
         lump_sum_inflows: mapLumpRows(lumpInOverride ?? lumpInRows, sa, ea),
-        swp_plans: mapSwpRows(swpOverride ?? swpRows),
       };
     },
-    [inflation, startAge, endAge, bucketRows, lumpOutRows, lumpInRows, swpRows]
+    [inflation, startAge, endAge, currentMonthlyExpense, bucketRows, lumpOutRows, lumpInRows]
   );
 
   const persistBucketRows = async (next: BucketRow[]) => {
@@ -364,46 +339,20 @@ export function AdminForm() {
     );
   };
 
-  const persistSwpRows = async (next: SwpRow[]) => {
-    setSavingSwp(true);
-    setError(null);
+  const handleCheckSwpAmount = async () => {
+    const age = Number(swpCheckAge);
+    if (!Number.isFinite(age)) return;
+    setSwpCheckLoading(true);
+    setSwpCheckError(null);
+    setSwpCheckResult(null);
     try {
-      const state = await saveSettings(
-        buildPayload(undefined, undefined, undefined, next)
-      );
-      setSwpRows(swpToRows(state.swp_plans ?? []));
-      setMessage("SWP plans saved.");
+      const { monthly_swp_lakhs } = await fetchSwpAmountAtAge(age);
+      setSwpCheckResult(monthly_swp_lakhs);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Save failed");
+      setSwpCheckError(err instanceof Error ? err.message : "Failed to compute SWP amount");
     } finally {
-      setSavingSwp(false);
+      setSwpCheckLoading(false);
     }
-  };
-
-  const defaultSwpRow = (): SwpRow => {
-    const sa = Number(startAge) || 60;
-    const ea = Number(endAge) || 90;
-    const start = Math.min(sa, 60);
-    const end = Math.min(ea, Math.max(start, 70));
-    return { startAge: start, endAge: end, monthly: "1" };
-  };
-
-  const addSwpRow = () => {
-    const next = [...swpRows, defaultSwpRow()];
-    setSwpRows(next);
-    void persistSwpRows(next);
-  };
-
-  const removeSwpRow = (index: number) => {
-    const next = swpRows.filter((_, i) => i !== index);
-    setSwpRows(next);
-    void persistSwpRows(next);
-  };
-
-  const updateSwpRow = (index: number, patch: Partial<SwpRow>) => {
-    setSwpRows((r) =>
-      r.map((row, i) => (i === index ? { ...row, ...patch } : row))
-    );
   };
 
   const onSave = async (e: React.FormEvent) => {
@@ -416,7 +365,6 @@ export function AdminForm() {
       setBucketRows(bucketsToRows(state.investment_buckets ?? []));
       setLumpOutRows(lumpsToRows(state.lump_sum_outgoes ?? []));
       setLumpInRows(lumpsToRows(state.lump_sum_inflows ?? []));
-      setSwpRows(swpToRows(state.swp_plans ?? []));
       setMessage("Saved.");
     } catch (err) {
       setError(err instanceof Error ? err.message : "Save failed");
@@ -445,11 +393,122 @@ export function AdminForm() {
         </p>
       )}
 
+      <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <label className="block">
+          <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
+            Inflation (%)
+          </span>
+          <input
+            type="number"
+            step="any"
+            required
+            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-zinc-900 shadow-sm dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            value={inflation}
+            onChange={(e) => setInflation(e.target.value)}
+          />
+        </label>
+        <label className="block">
+          <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
+            Start age
+          </span>
+          <input
+            type="number"
+            min={18}
+            max={100}
+            required
+            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-zinc-900 shadow-sm dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            value={startAge}
+            onChange={(e) => setStartAge(e.target.value)}
+          />
+        </label>
+        <label className="block">
+          <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
+            End age
+          </span>
+          <input
+            type="number"
+            min={18}
+            max={120}
+            required
+            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-zinc-900 shadow-sm dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            value={endAge}
+            onChange={(e) => setEndAge(e.target.value)}
+          />
+        </label>
+      </section>
+
       <section>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-            Investment buckets
-          </h2>
+        <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+          Current monthly expense
+        </h2>
+        <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+          Drives the Dashboard and Growth chart&apos;s withdrawal -- a single
+          amount held flat across the whole age range above, which (since
+          the projection already compounds in real, inflation-adjusted
+          terms) is the same as growing it with inflation every year.
+        </p>
+        <label className="mt-3 block max-w-xs">
+          <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
+            Monthly expense (Rs Lakhs)
+          </span>
+          <input
+            type="number"
+            step="any"
+            min={0}
+            required
+            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-zinc-900 shadow-sm dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+            value={currentMonthlyExpense}
+            onChange={(e) => setCurrentMonthlyExpense(e.target.value)}
+          />
+        </label>
+
+        <h3 className="mt-6 text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+          Check your monthly SWP amount
+        </h3>
+        <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+          The above is a real (today&apos;s-rupees) figure, so it&apos;s the
+          same at every age. This instead shows the NOMINAL amount --
+          actual rupees you&apos;d need to withdraw at that future age, after
+          inflation -- for your own budgeting reference. Not used by the
+          Dashboard/Growth projection itself.
+        </p>
+        <div className="mt-3 flex flex-wrap items-end gap-3">
+          <label className="block max-w-[10rem]">
+            <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
+              Age
+            </span>
+            <input
+              type="number"
+              min={Number(startAge) || 0}
+              className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-zinc-900 shadow-sm dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
+              value={swpCheckAge}
+              onChange={(e) => setSwpCheckAge(e.target.value)}
+            />
+          </label>
+          <button
+            type="button"
+            disabled={swpCheckLoading || swpCheckAge.trim() === ""}
+            onClick={() => void handleCheckSwpAmount()}
+            className="rounded-lg border border-zinc-300 px-3 py-2 text-sm font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-600 dark:text-zinc-200 dark:hover:bg-zinc-900"
+          >
+            {swpCheckLoading ? "Checking…" : "Check"}
+          </button>
+          {swpCheckResult !== null && (
+            <p className="text-sm text-zinc-700 dark:text-zinc-300">
+              ₹{swpCheckResult}L / month
+            </p>
+          )}
+        </div>
+        {swpCheckError && (
+          <p className="mt-2 text-xs text-red-700 dark:text-red-400">{swpCheckError}</p>
+        )}
+      </section>
+
+      <CollapsibleSection
+        title="Investment buckets"
+        description="Each bucket is a slice of your portfolio with its own size and expected nominal return. Yearly flows are applied pro-rata by bucket size; each bucket then compounds at its own real return after inflation. Adding or removing a row saves immediately."
+      >
+        <div className="flex justify-end">
           <button
             type="button"
             onClick={addBucketRow}
@@ -459,12 +518,6 @@ export function AdminForm() {
             + Add row
           </button>
         </div>
-        <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-          Each bucket is a slice of your portfolio with its own size and expected
-          nominal return. Yearly flows are applied pro-rata by bucket size; each
-          bucket then compounds at its own real return after inflation. Adding or
-          removing a row saves immediately.
-        </p>
 
         <div className="mt-4 overflow-x-auto rounded-xl border border-zinc-200 dark:border-zinc-800">
           <table className="min-w-full divide-y divide-zinc-200 text-sm dark:divide-zinc-800">
@@ -560,57 +613,13 @@ export function AdminForm() {
             Saving investment buckets…
           </p>
         )}
-      </section>
+      </CollapsibleSection>
 
-      <section className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        <label className="block">
-          <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
-            Inflation (%)
-          </span>
-          <input
-            type="number"
-            step="any"
-            required
-            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-zinc-900 shadow-sm dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-            value={inflation}
-            onChange={(e) => setInflation(e.target.value)}
-          />
-        </label>
-        <label className="block">
-          <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
-            Start age
-          </span>
-          <input
-            type="number"
-            min={18}
-            max={100}
-            required
-            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-zinc-900 shadow-sm dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-            value={startAge}
-            onChange={(e) => setStartAge(e.target.value)}
-          />
-        </label>
-        <label className="block">
-          <span className="text-xs font-medium uppercase tracking-wide text-zinc-500">
-            End age
-          </span>
-          <input
-            type="number"
-            min={18}
-            max={120}
-            required
-            className="mt-1 w-full rounded-lg border border-zinc-300 bg-white px-3 py-2 text-zinc-900 shadow-sm dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
-            value={endAge}
-            onChange={(e) => setEndAge(e.target.value)}
-          />
-        </label>
-      </section>
-
-      <section>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-            Expected lump sum outgoes (Rs Lakhs)
-          </h2>
+      <CollapsibleSection
+        title="Expected lump sum outgoes (Rs Lakhs)"
+        description="One-time expenses at a given age (e.g. car purchase, son's education). Each amount is deducted from your net worth that year before growth. Adding or removing a row saves immediately."
+      >
+        <div className="flex justify-end">
           <button
             type="button"
             onClick={addLumpOutRow}
@@ -620,11 +629,6 @@ export function AdminForm() {
             + Add row
           </button>
         </div>
-        <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-          One-time expenses at a given age (e.g. car purchase, son&apos;s
-          education). Each amount is deducted from your net worth that year
-          before growth. Adding or removing a row saves immediately.
-        </p>
 
         <div className="mt-4 overflow-x-auto rounded-xl border border-zinc-200 dark:border-zinc-800">
           <table className="min-w-full divide-y divide-zinc-200 text-sm dark:divide-zinc-800">
@@ -700,13 +704,13 @@ export function AdminForm() {
             Saving lump sum outgoes…
           </p>
         )}
-      </section>
+      </CollapsibleSection>
 
-      <section>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-            Expected lump sum inflows (Rs Lakhs)
-          </h2>
+      <CollapsibleSection
+        title="Expected lump sum inflows (Rs Lakhs)"
+        description="One-time receipts at a given age (e.g. inheritance, property sale). Each amount is added to your net worth that year before growth. Adding or removing a row saves immediately."
+      >
+        <div className="flex justify-end">
           <button
             type="button"
             onClick={addLumpInRow}
@@ -716,11 +720,6 @@ export function AdminForm() {
             + Add row
           </button>
         </div>
-        <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-          One-time receipts at a given age (e.g. inheritance, property sale).
-          Each amount is added to your net worth that year before growth.
-          Adding or removing a row saves immediately.
-        </p>
 
         <div className="mt-4 overflow-x-auto rounded-xl border border-zinc-200 dark:border-zinc-800">
           <table className="min-w-full divide-y divide-zinc-200 text-sm dark:divide-zinc-800">
@@ -796,121 +795,7 @@ export function AdminForm() {
             Saving lump sum inflows…
           </p>
         )}
-      </section>
-
-      <section>
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-            Systematic withdrawal plan (SWP)
-          </h2>
-          <button
-            type="button"
-            onClick={addSwpRow}
-            disabled={savingSwp}
-            className="rounded-lg border border-zinc-300 px-3 py-1.5 text-sm font-medium text-zinc-800 hover:bg-zinc-50 disabled:opacity-60 dark:border-zinc-600 dark:text-zinc-200 dark:hover:bg-zinc-900"
-          >
-            + Add row
-          </button>
-        </div>
-        <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-          Fixed monthly withdrawal between start and end age (inclusive). Each
-          year in that range, 12 × monthly amount is deducted from corpus before
-          growth (e.g. ages 60–70 at 1 lakh/month, ages 81–85 at 2 lakhs/month).
-          Adding or removing a row saves immediately.
-        </p>
-
-        <div className="mt-4 overflow-x-auto rounded-xl border border-zinc-200 dark:border-zinc-800">
-          <table className="min-w-full divide-y divide-zinc-200 text-sm dark:divide-zinc-800">
-            <thead className="bg-zinc-50 dark:bg-zinc-900/50">
-              <tr>
-                <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
-                  Start age
-                </th>
-                <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
-                  End age
-                </th>
-                <th className="px-3 py-2 text-left font-medium text-zinc-600 dark:text-zinc-400">
-                  Monthly (Rs Lakhs)
-                </th>
-                <th className="px-3 py-2 text-right font-medium text-zinc-600 dark:text-zinc-400">
-                  {/* remove */}
-                </th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-zinc-100 bg-white dark:divide-zinc-800 dark:bg-zinc-950">
-              {swpRows.length === 0 ? (
-                <tr>
-                  <td
-                    colSpan={4}
-                    className="px-3 py-4 text-center text-zinc-500 dark:text-zinc-400"
-                  >
-                    No SWP plans yet. Use + to add one.
-                  </td>
-                </tr>
-              ) : (
-                swpRows.map((row, i) => (
-                  <tr key={`swp-${i}-${row.startAge}-${row.endAge}`}>
-                    <td className="px-3 py-2">
-                      <input
-                        type="number"
-                        min={0}
-                        max={120}
-                        className="w-20 rounded border border-zinc-200 bg-transparent px-2 py-1 dark:border-zinc-700"
-                        value={row.startAge}
-                        onChange={(e) =>
-                          updateSwpRow(i, {
-                            startAge: Number(e.target.value),
-                          })
-                        }
-                      />
-                    </td>
-                    <td className="px-3 py-2">
-                      <input
-                        type="number"
-                        min={0}
-                        max={120}
-                        className="w-20 rounded border border-zinc-200 bg-transparent px-2 py-1 dark:border-zinc-700"
-                        value={row.endAge}
-                        onChange={(e) =>
-                          updateSwpRow(i, { endAge: Number(e.target.value) })
-                        }
-                      />
-                    </td>
-                    <td className="px-3 py-2">
-                      <input
-                        type="number"
-                        step="any"
-                        min={0}
-                        className="w-full min-w-[6rem] rounded border border-zinc-200 bg-transparent px-2 py-1 dark:border-zinc-700"
-                        value={row.monthly}
-                        onChange={(e) =>
-                          updateSwpRow(i, { monthly: e.target.value })
-                        }
-                      />
-                    </td>
-                    <td className="px-3 py-2 text-right">
-                      <button
-                        type="button"
-                        onClick={() => removeSwpRow(i)}
-                        disabled={savingSwp}
-                        className="rounded-md px-2 py-1 text-xs font-medium text-red-700 hover:bg-red-50 disabled:opacity-60 dark:text-red-400 dark:hover:bg-red-950/50"
-                        aria-label="Remove row"
-                      >
-                        −
-                      </button>
-                    </td>
-                  </tr>
-                ))
-              )}
-            </tbody>
-          </table>
-        </div>
-        {savingSwp && (
-          <p className="mt-2 text-xs text-zinc-500 dark:text-zinc-400">
-            Saving SWP plans…
-          </p>
-        )}
-      </section>
+      </CollapsibleSection>
 
       <div>
         <button

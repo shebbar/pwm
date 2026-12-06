@@ -25,13 +25,6 @@ Haiku's misses, across the 33 runs (11 cases × 3 runs each) -- shown with expla
 
 Sonnet passed all 11 cases across all 3 runs. (Three runs per case is a small sample — read this as a real, reproducible snapshot, not a definitive accuracy claim.) Full report with the per-category breakdown: regenerate with `npm run evals -- --models claude-haiku,claude-sonnet --runs 3` (writes to `backend/evals/results/`, gitignored).
 
-<p align="center">
-  <img src="docs/screenshots/dashboard-chat-proposal.png" width="32%" alt="Dashboard with chat and a pending proposal" />
-  <img src="docs/screenshots/admin-runs.png" width="32%" alt="Agent run observability dashboard" />
-  <img src="docs/screenshots/admin-run-detail.png" width="32%" alt="Critic agent's review of another run" />
-</p>
-<p align="center"><em>Left to right: the chat UI with a pending proposal, the observability dashboard, and the critic agent's review of another run — all using the app's built-in fictional demo data (<code>npm run seed:demo</code>), not real financial information.</em></p>
-
 The rest of this README is the detailed engineering reference — how each piece works, the trade-offs behind it, and how to run it yourself.
 
 ## Stack
@@ -43,10 +36,10 @@ The rest of this README is the detailed engineering reference — how each piece
 
 ## How it works
 
-- [backend/src/projection.ts](backend/src/projection.ts) — the only place that does math. `buildProjection` walks year by year, nets out flows/lump sums/SWP withdrawals, compounds each investment bucket at its own real (inflation-adjusted) return. Pure, deterministic, no I/O.
+- [backend/src/projection.ts](backend/src/projection.ts) — the only place that does math. `buildProjection` walks year by year, nets out flows/lump sums/withdrawals, compounds each investment bucket at its own real (inflation-adjusted) return. Pure, deterministic, no I/O. The real withdrawal is derived, not a saved assumption: `expenseDerivedSwp` turns a single `current_monthly_expense_lakhs` setting into a flat withdrawal band across the whole plan horizon — flat in real terms is mathematically identical to growing it with inflation in nominal terms, since the engine already models everything in real terms (see that function's own comment for the derivation). A separate `nominalMonthlySwpAtAge` answers the different, purely informational question "how many actual rupees will this be at age X" — it's never fed back into the projection.
 - [backend/src/data.ts](backend/src/data.ts) — all Postgres reads/writes.
-- [backend/src/routes/api.ts](backend/src/routes/api.ts) — REST API the dashboard/admin screen use (`GET/PUT /api/settings`, `GET /api/projection`) plus the chat endpoint (`POST /api/chat`, streamed over SSE).
-- [backend/src/tools.ts](backend/src/tools.ts) — a typed tool layer (zod schemas + handlers) wrapping the engine: `get_portfolio`, `get_buckets`, `get_expenses`, `run_projection` (read); `propose_update_assumption`, `propose_add_expense` (propose -- stage a change for approval, write nothing); `update_assumption`, `add_expense` (write -- never exposed to an agent, only reachable via the approval endpoint below and `tools.smoke.ts`). Only [backend/src/mcp-server.ts](backend/src/mcp-server.ts) imports this directly anymore — it's the single place that owns which tools exist and which ones are exposed.
+- [backend/src/routes/api.ts](backend/src/routes/api.ts) — REST API the dashboard/admin screen use (`GET/PUT /api/settings`, `GET /api/projection`, `GET /api/swp-amount`) plus the chat endpoint (`POST /api/chat`, streamed over SSE).
+- [backend/src/tools.ts](backend/src/tools.ts) — a typed tool layer (zod schemas + handlers) wrapping the engine: `get_portfolio`, `get_buckets`, `get_expenses`, `get_swp_amount_at_age`, `run_projection` (read); `propose_update_assumption`, `propose_add_expense` (propose -- stage a change for approval, write nothing); `update_assumption`, `add_expense` (write -- never exposed to an agent, only reachable via the approval endpoint below and `tools.smoke.ts`). Only [backend/src/mcp-server.ts](backend/src/mcp-server.ts) imports this directly anymore — it's the single place that owns which tools exist and which ones are exposed.
 - [backend/src/mcp-server.ts](backend/src/mcp-server.ts) — an MCP server over Streamable HTTP, exposing read and propose tools to any MCP client: Claude Desktop, this app's own in-house chat agent, or anything else that speaks MCP. A separate deployable service on purpose — different trust boundary than a trusted internal caller, own scaling/latency profile. Two scoped bearer tokens rather than one shared secret: `MCP_READ_TOKEN` (read-only tools) and `MCP_PROPOSE_TOKEN` (read + propose, a strict superset). Whichever token a caller presents *is* its scope — no identity/role lookup layer, since there's no concept of distinct users here, just a small fixed set of known callers. The server is stateless (builds a fresh tool registry per request), so scoping a tool out for a given caller means it's absent from both `tools/list` and `tools/call` — one mechanism, not two. This app's own agent uses the propose token; give external clients (Claude Desktop) the read token. Every call is logged with its scope (`[mcp] scope=... tool=... -> ok/error`); a `pending_actions`-style persisted/queryable audit log for this is deferred to the observability phase rather than half-built here.
 - Human-in-the-loop approvals: a `propose_*` tool call creates a `pending_actions` row (proposed input + a before/after projection impact snapshot: depletion age, corpus at end age) and writes nothing else. `POST /api/actions/:id/approve` applies the write (via the same `update_assumption`/`add_expense` handlers, now transaction-aware) and flips the row's status; `/reject` just flips the status. Both are idempotent — deciding an already-decided row is a no-op, not a double-write. Pending actions lazily expire after `PENDING_ACTION_TTL_MINUTES` (default 30). `/api/actions/*` sits behind its own bearer token (`ACTIONS_AUTH_TOKEN`, separate from MCP's) since the caller here is the browser, not another backend process — see its env var entry below for the honest limits of that protection. The chat UI ([frontend/app/ChatPanel.tsx](frontend/app/ChatPanel.tsx)) renders a proposal card with Approve/Reject buttons whenever the agent proposes a change.
 - [backend/src/agent.ts](backend/src/agent.ts) — the reason→act→observe loop for the in-app chat: gets an `LlmProvider` from `llm/registry.ts`, calls tools via an MCP *client* connection to `mcp-server.ts` (not a direct import), loops until a final answer. It knows nothing about Postgres, the projection engine, or any specific LLM vendor's SDK — only the canonical types in `llm/types.ts` and how to talk to an MCP server.
@@ -91,7 +84,7 @@ backend/
 frontend/
   app/
     page.tsx              dashboard
-    admin/                 edit buckets, flows, lump sums, SWP, assumptions
+    admin/                 edit buckets, flows, lump sums, current monthly expense, assumptions
       runs/                   agent_runs list (filters + stats) and [id] detail (merged timeline)
     growth/                  projection chart
     ChatPanel.tsx              what-if chat UI + proposal approve/reject cards

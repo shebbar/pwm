@@ -8,7 +8,8 @@ export default function AdminPage() {
       </h1>
       <p className="mt-2 max-w-2xl text-sm text-zinc-600 dark:text-zinc-400">
         Set your investment buckets (corpus and return per bucket), inflation,
-        lump sum inflows and outflows by age, and systematic withdrawal plans.
+        lump sum inflows and outflows by age, and your current monthly
+        expense (the withdrawal driver for the Dashboard/Growth projection).
         All amounts are Rs Lakhs.
       </p>
       <div className="mt-8">

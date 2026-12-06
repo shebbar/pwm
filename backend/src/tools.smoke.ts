@@ -33,6 +33,15 @@ async function main() {
     })
   );
 
+  console.log(
+    "get_swp_amount_at_age (start_age) ->",
+    await call("get_swp_amount_at_age", { age: start_age })
+  );
+  console.log(
+    "get_swp_amount_at_age (start_age + 10) ->",
+    await call("get_swp_amount_at_age", { age: start_age + 10 })
+  );
+
   const baseline = (await call("run_projection", { assumptions: {} })) as {
     points: unknown[];
     depletion_age: number | null;
