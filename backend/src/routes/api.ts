@@ -55,7 +55,6 @@ import {
   loadLumpSumInflows,
   loadLumpSumOutgoes,
   loadSettings,
-  loadSwpPlans,
   recomputeAllMfReturns,
   recordSipInstallment,
   refreshMfDataSource,
@@ -100,7 +99,7 @@ import {
   validateExtractedFdRates,
 } from "../fd-scraper/validate.js";
 import { estimateCostUsd, listVendors } from "../llm/registry.js";
-import { buildProjection } from "../projection.js";
+import { buildProjection, expenseDerivedSwp, nominalMonthlySwpAtAge } from "../projection.js";
 
 const flowSchema = z.object({
   age: z.number().int().min(0).max(120),
@@ -112,17 +111,6 @@ const lumpSumSchema = z.object({
   age: z.number().int().min(0).max(120),
   amount_lakhs: z.number().finite().nonnegative(),
 });
-
-const swpPlanSchema = z
-  .object({
-    start_age: z.number().int().min(0).max(120),
-    end_age: z.number().int().min(0).max(120),
-    monthly_amount_lakhs: z.number().finite().nonnegative(),
-  })
-  .refine((p) => p.start_age <= p.end_age, {
-    message: "start_age must be <= end_age",
-    path: ["end_age"],
-  });
 
 const chatMessageSchema = z.object({
   role: z.enum(["user", "assistant"]),
@@ -162,10 +150,10 @@ const putBodySchema = z.object({
   inflation_pct: z.number().finite(),
   start_age: z.number().int().min(18).max(100),
   end_age: z.number().int().min(18).max(120),
+  current_monthly_expense_lakhs: z.number().finite().nonnegative().default(0),
   flows: z.array(flowSchema),
   lump_sum_outgoes: z.array(lumpSumSchema).default([]),
   lump_sum_inflows: z.array(lumpSumSchema).default([]),
-  swp_plans: z.array(swpPlanSchema).default([]),
 });
 
 const rejectActionSchema = z.object({
@@ -217,14 +205,13 @@ apiRouter.get("/settings", async (_req, res, next) => {
     const flows = await loadFlows();
     const lump_sum_outgoes = await loadLumpSumOutgoes();
     const lump_sum_inflows = await loadLumpSumInflows();
-    const swp_plans = await loadSwpPlans();
     const projection = buildProjection(
       settings,
       investment_buckets,
       flows,
       lump_sum_outgoes,
       lump_sum_inflows,
-      swp_plans
+      expenseDerivedSwp(settings)
     );
     res.json({
       settings,
@@ -232,7 +219,6 @@ apiRouter.get("/settings", async (_req, res, next) => {
       flows,
       lump_sum_outgoes,
       lump_sum_inflows,
-      swp_plans,
       projection,
     });
   } catch (e) {
@@ -260,9 +246,10 @@ apiRouter.put("/settings", async (req, res, next) => {
         inflation_pct = $1,
         start_age = $2,
         end_age = $3,
+        current_monthly_expense_lakhs = $4,
         updated_at = NOW()
        WHERE id = 1`,
-      [b.inflation_pct, b.start_age, b.end_age]
+      [b.inflation_pct, b.start_age, b.end_age, b.current_monthly_expense_lakhs]
     );
     await client.query(`DELETE FROM investment_buckets`);
     for (const bucket of b.investment_buckets) {
@@ -304,14 +291,6 @@ apiRouter.put("/settings", async (req, res, next) => {
         [l.age, l.amount_lakhs]
       );
     }
-    await client.query(`DELETE FROM swp_plans`);
-    for (const p of b.swp_plans) {
-      await client.query(
-        `INSERT INTO swp_plans (start_age, end_age, monthly_amount_lakhs)
-         VALUES ($1, $2, $3)`,
-        [p.start_age, p.end_age, p.monthly_amount_lakhs]
-      );
-    }
     await client.query("COMMIT");
 
     const settings = await loadSettings();
@@ -319,14 +298,13 @@ apiRouter.put("/settings", async (req, res, next) => {
     const flows = await loadFlows();
     const lump_sum_outgoes = await loadLumpSumOutgoes();
     const lump_sum_inflows = await loadLumpSumInflows();
-    const swp_plans = await loadSwpPlans();
     const projection = buildProjection(
       settings,
       investment_buckets,
       flows,
       lump_sum_outgoes,
       lump_sum_inflows,
-      swp_plans
+      expenseDerivedSwp(settings)
     );
     res.json({
       settings,
@@ -334,7 +312,6 @@ apiRouter.put("/settings", async (req, res, next) => {
       flows,
       lump_sum_outgoes,
       lump_sum_inflows,
-      swp_plans,
       projection,
     });
   } catch (e) {
@@ -1591,7 +1568,6 @@ apiRouter.get("/projection", async (_req, res, next) => {
     const flows = await loadFlows();
     const lump_sum_outgoes = await loadLumpSumOutgoes();
     const lump_sum_inflows = await loadLumpSumInflows();
-    const swp_plans = await loadSwpPlans();
     res.json({
       projection: buildProjection(
         settings,
@@ -1599,11 +1575,34 @@ apiRouter.get("/projection", async (_req, res, next) => {
         flows,
         lump_sum_outgoes,
         lump_sum_inflows,
-        swp_plans
+        expenseDerivedSwp(settings)
       ),
     });
   } catch (e) {
     next(e);
+  }
+});
+
+const swpAmountQuerySchema = z.object({
+  age: z.coerce.number().int().min(0).max(120),
+});
+
+// swpSwap: "Check your monthly SWP amount" -- a standalone, user-facing
+// lookup (nominalMonthlySwpAtAge, projection.ts), not part of the corpus
+// projection itself. age < start_age is rejected with the function's own
+// error message rather than a generic 400.
+apiRouter.get("/swp-amount", async (req, res) => {
+  const parsed = swpAmountQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.flatten() });
+    return;
+  }
+  try {
+    const settings = await loadSettings();
+    const monthly_swp_lakhs = nominalMonthlySwpAtAge(settings, parsed.data.age);
+    res.json({ age: parsed.data.age, monthly_swp_lakhs });
+  } catch (e) {
+    res.status(400).json({ error: e instanceof Error ? e.message : "Failed to compute SWP amount" });
   }
 });
 

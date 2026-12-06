@@ -8,12 +8,13 @@ import {
   loadLumpSumInflows,
   loadLumpSumOutgoes,
   loadSettings,
-  loadSwpPlans,
   updateAssumption,
 } from "./data.js";
 import {
   buildProjection,
   corpusDepletionAge,
+  expenseDerivedSwp,
+  nominalMonthlySwpAtAge,
   totalCorpusLakhs,
   weightedReturnPct,
   type InvestmentBucketRow,
@@ -94,7 +95,7 @@ const getExpensesInput = z.object({ year_range: yearRangeSchema });
 const getExpensesTool = {
   name: "get_expenses",
   description:
-    "All planned cash flows in an age range: annual inflows/outflows, one-off lump sums (in/out), and SWP withdrawals.",
+    "All planned cash flows in an age range: annual inflows/outflows and one-off lump sums (in/out). For SWP withdrawals, use get_swp_amount_at_age instead -- this tool no longer carries a saved SWP schedule.",
   kind: "read",
   inputSchema: getExpensesInput,
   handler: async ({ year_range }: z.infer<typeof getExpensesInput>) => {
@@ -102,22 +103,34 @@ const getExpensesTool = {
       rows.filter(
         (r) => r.age >= year_range.start_age && r.age <= year_range.end_age
       );
-    const overlaps = (p: { start_age: number; end_age: number }) =>
-      p.start_age <= year_range.end_age && p.end_age >= year_range.start_age;
 
-    const [flows, lumpOut, lumpIn, swp] = await Promise.all([
+    const [flows, lumpOut, lumpIn] = await Promise.all([
       loadFlows(),
       loadLumpSumOutgoes(),
       loadLumpSumInflows(),
-      loadSwpPlans(),
     ]);
 
     return {
       flows: inRange(flows),
       lump_sum_outgoes: inRange(lumpOut),
       lump_sum_inflows: inRange(lumpIn),
-      swp_plans: swp.filter(overlaps),
     };
+  },
+} satisfies Tool;
+
+const getSwpAmountInput = z.object({
+  age: z.number().int().min(0).max(120),
+});
+
+const getSwpAmountTool = {
+  name: "get_swp_amount_at_age",
+  description:
+    "The NOMINAL (actual rupees at that future age, not today's rupees) monthly SWP amount the real plan's current_monthly_expense_lakhs implies at a given age -- current_monthly_expense_lakhs itself, compounded by inflation_pct for every year between start_age and the given age. At start_age it equals current_monthly_expense_lakhs exactly. age must be >= start_age.",
+  kind: "read",
+  inputSchema: getSwpAmountInput,
+  handler: async ({ age }: z.infer<typeof getSwpAmountInput>) => {
+    const settings = await loadSettings();
+    return { age, monthly_swp_lakhs: nominalMonthlySwpAtAge(settings, age) };
   },
 } satisfies Tool;
 
@@ -168,22 +181,20 @@ const runProjectionInput = z.object({
 const runProjectionTool = {
   name: "run_projection",
   description:
-    "Runs the deterministic year-by-year corpus projection with optional hypothetical overrides (inflation, age range, per-bucket corpus/return, and/or a full replacement SWP withdrawal schedule via swp_override -- e.g. different monthly amounts over different age bands, not limited to the saved bands). Does not write anything -- this is the tool for what-if questions. Returns { points, depletion_age }: depletion_age is the first age where corpus reaches zero or below (null if it never does) -- always read this field instead of scanning points yourself.",
+    "Runs the deterministic year-by-year corpus projection with optional hypothetical overrides (inflation, age range, per-bucket corpus/return, and/or a full replacement SWP withdrawal schedule via swp_override -- e.g. different monthly amounts over different age bands). Without swp_override, the baseline withdrawal is derived from the real plan's current_monthly_expense_lakhs (a single flat band across the whole age range -- see expenseDerivedSwp). Does not write anything -- this is the tool for what-if questions. Returns { points, depletion_age }: depletion_age is the first age where corpus reaches zero or below (null if it never does) -- always read this field instead of scanning points yourself.",
   kind: "read",
   inputSchema: runProjectionInput,
   handler: async ({
     assumptions,
     horizon,
   }: z.infer<typeof runProjectionInput>) => {
-    const [settings, buckets, flows, lumpOut, lumpIn, swp] =
-      await Promise.all([
-        loadSettings(),
-        loadInvestmentBuckets(),
-        loadFlows(),
-        loadLumpSumOutgoes(),
-        loadLumpSumInflows(),
-        loadSwpPlans(),
-      ]);
+    const [settings, buckets, flows, lumpOut, lumpIn] = await Promise.all([
+      loadSettings(),
+      loadInvestmentBuckets(),
+      loadFlows(),
+      loadLumpSumOutgoes(),
+      loadLumpSumInflows(),
+    ]);
 
     const startAge = assumptions.start_age ?? settings.start_age;
     const endAge = horizon
@@ -194,6 +205,7 @@ const runProjectionTool = {
       inflation_pct: String(assumptions.inflation_pct ?? settings.inflation_pct),
       start_age: startAge,
       end_age: endAge,
+      current_monthly_expense_lakhs: settings.current_monthly_expense_lakhs,
     };
 
     const overrideByName = new Map(
@@ -216,7 +228,7 @@ const runProjectionTool = {
           end_age: p.end_age,
           monthly_amount_lakhs: String(p.monthly_amount_lakhs),
         }))
-      : swp;
+      : expenseDerivedSwp(effectiveSettings);
 
     const points = buildProjection(
       effectiveSettings,
@@ -296,16 +308,17 @@ function summarize(points: YearPoint[]): ImpactSummary {
 async function computeAssumptionImpact(
   input: ProposeUpdateAssumptionInput
 ): Promise<{ before: ImpactSummary; after: ImpactSummary }> {
-  const [settings, buckets, flows, lumpOut, lumpIn, swp] = await Promise.all([
+  const [settings, buckets, flows, lumpOut, lumpIn] = await Promise.all([
     loadSettings(),
     loadInvestmentBuckets(),
     loadFlows(),
     loadLumpSumOutgoes(),
     loadLumpSumInflows(),
-    loadSwpPlans(),
   ]);
 
-  const before = summarize(buildProjection(settings, buckets, flows, lumpOut, lumpIn, swp));
+  const before = summarize(
+    buildProjection(settings, buckets, flows, lumpOut, lumpIn, expenseDerivedSwp(settings))
+  );
 
   let afterSettings: SettingsRow = settings;
   let afterBuckets: InvestmentBucketRow[] = buckets;
@@ -333,7 +346,7 @@ async function computeAssumptionImpact(
   }
 
   const after = summarize(
-    buildProjection(afterSettings, afterBuckets, flows, lumpOut, lumpIn, swp)
+    buildProjection(afterSettings, afterBuckets, flows, lumpOut, lumpIn, expenseDerivedSwp(afterSettings))
   );
   return { before, after };
 }
@@ -341,15 +354,15 @@ async function computeAssumptionImpact(
 async function computeExpenseImpact(
   input: z.infer<typeof proposeAddExpenseInput>
 ): Promise<{ before: ImpactSummary; after: ImpactSummary }> {
-  const [settings, buckets, flows, lumpOut, lumpIn, swp] = await Promise.all([
+  const [settings, buckets, flows, lumpOut, lumpIn] = await Promise.all([
     loadSettings(),
     loadInvestmentBuckets(),
     loadFlows(),
     loadLumpSumOutgoes(),
     loadLumpSumInflows(),
-    loadSwpPlans(),
   ]);
 
+  const swp = expenseDerivedSwp(settings);
   const before = summarize(buildProjection(settings, buckets, flows, lumpOut, lumpIn, swp));
   const afterLumpOut = [...lumpOut, { age: input.age, amount_lakhs: String(input.amount_lakhs) }];
   const after = summarize(
@@ -531,6 +544,7 @@ export const tools: Tool[] = [
   getPortfolioTool,
   getBucketsTool,
   getExpensesTool,
+  getSwpAmountTool,
   runProjectionTool,
   updateAssumptionTool,
   addExpenseTool,

@@ -6,7 +6,6 @@ import type {
   InvestmentBucketRow,
   LumpSumRow,
   SettingsRow,
-  SwpPlanRow,
 } from "./projection.js";
 
 // Minimal duck-typed interface rather than importing pg's Pool/PoolClient
@@ -19,7 +18,7 @@ type Queryable = {
 
 export async function loadSettings(): Promise<SettingsRow> {
   const { rows } = await pool.query<SettingsRow>(
-    `SELECT inflation_pct, start_age, end_age FROM app_settings WHERE id = 1`
+    `SELECT inflation_pct, start_age, end_age, current_monthly_expense_lakhs FROM app_settings WHERE id = 1`
   );
   if (!rows[0]) throw new Error("Missing app_settings row");
   return rows[0];
@@ -53,13 +52,6 @@ export async function loadLumpSumInflows(): Promise<LumpSumRow[]> {
   return rows;
 }
 
-export async function loadSwpPlans(): Promise<SwpPlanRow[]> {
-  const { rows } = await pool.query<SwpPlanRow>(
-    `SELECT start_age, end_age, monthly_amount_lakhs
-     FROM swp_plans ORDER BY start_age, id`
-  );
-  return rows;
-}
 
 export function filterLumps(
   lumps: { age: number; amount_lakhs: number }[],

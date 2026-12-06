@@ -2,6 +2,7 @@ export type SettingsRow = {
   inflation_pct: string;
   start_age: number;
   end_age: number;
+  current_monthly_expense_lakhs: string;
 };
 
 export type InvestmentBucketRow = {
@@ -90,6 +91,65 @@ function swpAnnualByAge(
     }
   }
   return map;
+}
+
+/** Derives a single flat SWP band (start_age-end_age, the real plan's
+ *  current_monthly_expense_lakhs) for the "real" (not what-if) projection --
+ *  swpSwap branch: the live Dashboard/Growth calculation uses this instead
+ *  of a saved, age-banded SWP assumption (that mechanism -- migration 004's
+ *  swp_plans table and its own admin UI -- was removed outright once this
+ *  was verified correct; see migration 028).
+ *
+ *  Deliberately does NOT multiply by any inflation factor here, even
+ *  though the whole point is "grows with inflation" -- buildProjection
+ *  already operates in real (today's-rupees) terms throughout: every
+ *  flow/lump-sum/SWP amount is a flat, nominal-at-that-age-year figure,
+ *  and realGrowthFactor nets inflation out of the corpus's own growth
+ *  rate rather than inflating withdrawals forward. A withdrawal that's
+ *  flat in real terms is mathematically identical to one that grows with
+ *  inflation in nominal terms -- the real-terms modeling IS the inflation
+ *  adjustment, so an single unchanging band across the whole horizon is
+ *  already correct, not a simplification pending a follow-up fix.
+ *
+ *  Returns [] (no withdrawal at all) when the figure isn't set yet (0 or
+ *  non-finite) -- a named gap, same convention as every other "not filled
+ *  in yet" case in this app, not a guess at what the user might mean. */
+export function expenseDerivedSwp(settings: SettingsRow): SwpPlanRow[] {
+  const monthly = Number(settings.current_monthly_expense_lakhs);
+  if (!Number.isFinite(monthly) || monthly <= 0) return [];
+  return [
+    {
+      start_age: settings.start_age,
+      end_age: settings.end_age,
+      monthly_amount_lakhs: String(monthly),
+    },
+  ];
+}
+
+/** The NOMINAL (actual rupees at that future age, not today's rupees)
+ *  monthly SWP the real plan's current_monthly_expense_lakhs implies at a
+ *  given age -- a standalone, user-facing "what will I actually need to
+ *  withdraw at age X" figure, distinct from expenseDerivedSwp above. At
+ *  start_age this equals current_monthly_expense_lakhs exactly (zero years
+ *  of inflation have elapsed); at any later age it's that figure compounded
+ *  by inflation_pct for (age - start_age) years, same annual-compounding
+ *  convention as realGrowthFactor elsewhere in this file.
+ *
+ *  Deliberately NOT fed into buildProjection -- that engine already models
+ *  every flow in real terms (see expenseDerivedSwp's comment on why a flat
+ *  real band already IS the inflation-adjusted equivalent); feeding this
+ *  nominal, inflation-compounded figure into it instead would double-count
+ *  inflation (once via this growth, again via realGrowthFactor's own
+ *  inflation netting). This function exists purely to answer the human's
+ *  own future-budgeting question, not to change the corpus math. */
+export function nominalMonthlySwpAtAge(settings: SettingsRow, age: number): number {
+  if (age < settings.start_age) {
+    throw new Error(`age (${age}) must be >= start_age (${settings.start_age}).`);
+  }
+  const monthly = Number(settings.current_monthly_expense_lakhs);
+  const inflation = Number(settings.inflation_pct) / 100;
+  const years = age - settings.start_age;
+  return round4(monthly * Math.pow(1 + inflation, years));
 }
 
 /** Apply net cash flow across buckets in proportion to each bucket's balance. */
