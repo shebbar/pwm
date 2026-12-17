@@ -7,10 +7,12 @@
 # Then run:
 #   docker compose up --build
 #
-# Browser uses http://localhost:3000 → API http://localhost:4000.
+# Browser uses http://localhost:3000 → API http://localhost:4000 (loopback-
+# bound, same machine only -- see the api service's ports comment).
 # MCP server (Streamable HTTP, scoped bearer-token auth) on http://localhost:4100/mcp.
-# Requires MCP_READ_TOKEN and MCP_PROPOSE_TOKEN set in .env (e.g. `openssl rand -hex 32` each).
-# This app's own agent uses MCP_PROPOSE_TOKEN; give external clients (e.g. Claude Desktop) MCP_READ_TOKEN.
+# Requires MCP_READ_TOKEN, MCP_PROPOSE_TOKEN, and API_AUTH_TOKEN set in .env
+# (e.g. `openssl rand -hex 32` each). This app's own agent uses
+# MCP_PROPOSE_TOKEN; give external clients (e.g. Claude Desktop) MCP_READ_TOKEN.
 services:
   api:
     build:
@@ -35,13 +37,24 @@ services:
       # this same process -- it connects with the read-only token since it
       # has no propose_* tools at all.
       MCP_READ_TOKEN: ${MCP_READ_TOKEN:-}
-      # Guards /api/actions/* (approve/reject proposals) -- separate token
-      # from the MCP tokens since the caller here is the browser, not
-      # another backend process. Must match frontend's build-time
-      # NEXT_PUBLIC_ACTIONS_TOKEN below.
-      ACTIONS_AUTH_TOKEN: ${ACTIONS_AUTH_TOKEN:-}
+      # Guards the whole REST API (settings, mf-universe, holdings,
+      # profiles, banks, chat, actions, ...) -- separate token from the MCP
+      # tokens since the caller here is the browser, not another backend
+      # process. Must match frontend's build-time NEXT_PUBLIC_API_AUTH_TOKEN
+      # below. Required: the api service refuses to start without it, same
+      # as the MCP tokens below.
+      API_AUTH_TOKEN: ${API_AUTH_TOKEN:-}
+      # Only this origin's browser requests are allowed to read responses
+      # (CORS) -- change if you serve the frontend from somewhere else.
+      FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-http://localhost:3000}
     ports:
-      - "4000:4000"
+      # Host-side bound to loopback only, same reasoning as the mcp
+      # service below -- the documented usage pattern is one machine,
+      # browser and Docker host the same box. If you access this from
+      # another device on your LAN, override to "4000:4000" (and tighten
+      # FRONTEND_ORIGIN/API_AUTH_TOKEN exposure accordingly -- loopback
+      # binding was covering for the lack of those before this review).
+      - "127.0.0.1:4000:4000"
     networks:
       - pwm-net
 
@@ -81,10 +94,11 @@ services:
         # Browser (your machine) → API on host port 4000
         NEXT_PUBLIC_API_URL: http://localhost:4000
         # Baked into the JS bundle at build time -- must match the api
-        # service's ACTIONS_AUTH_TOKEN above. See routes/api.ts's comment
-        # on requireActionsAuth for why this level of protection is enough
-        # here (not a real secret, just stops blind/automated requests).
-        NEXT_PUBLIC_ACTIONS_TOKEN: ${ACTIONS_AUTH_TOKEN:-}
+        # service's API_AUTH_TOKEN above. See routes/api.ts's comment on
+        # requireApiAuth for why this level of protection is enough here
+        # (not a real secret, just stops a request from succeeding
+        # without it).
+        NEXT_PUBLIC_API_AUTH_TOKEN: ${API_AUTH_TOKEN:-}
     container_name: pwm-frontend
     environment:
       # Next.js server-side fetch inside this container → API service on Docker network

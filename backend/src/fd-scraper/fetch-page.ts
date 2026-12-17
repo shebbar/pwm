@@ -1,5 +1,6 @@
 import { chromium } from "playwright";
 import { convert } from "html-to-text";
+import { assertSafeExternalUrl } from "../url-safety.js";
 
 export class FdPageFetchError extends Error {}
 
@@ -100,6 +101,7 @@ async function gotoAndSelectTab(
  *  the same "includes everything" property as DOM textContent, without
  *  needing a browser at all. */
 export async function fetchFdSourceContent(url: string): Promise<FetchedFdContent> {
+  await assertSafeExternalUrl(url);
   let response: Response;
   try {
     response = await fetch(url, { headers: { "User-Agent": REALISTIC_USER_AGENT } });
@@ -135,6 +137,7 @@ export async function fetchFdSourceContent(url: string): Promise<FetchedFdConten
  *  defaulting to "Monthly Income") needs the click here too, not just for
  *  the screenshot. */
 export async function fetchFdRatesTextViaBrowser(url: string, tabLabel: string | null): Promise<string> {
+  await assertSafeExternalUrl(url);
   const browser = await chromium.launch({ args: FINGERPRINT_MASK_ARGS });
   try {
     const context = await browser.newContext({ userAgent: REALISTIC_USER_AGENT });
@@ -161,6 +164,7 @@ export async function fetchFdRatesTextViaBrowser(url: string, tabLabel: string |
  *  branch); a configured label that fails to click throws rather than
  *  silently capturing the wrong tab. */
 export async function captureFdPageScreenshot(url: string, tabLabel: string | null): Promise<string> {
+  await assertSafeExternalUrl(url);
   const browser = await chromium.launch({ args: FINGERPRINT_MASK_ARGS });
   try {
     const context = await browser.newContext({ userAgent: REALISTIC_USER_AGENT });
