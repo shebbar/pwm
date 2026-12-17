@@ -1,14 +1,19 @@
 import "dotenv/config";
 import cors from "cors";
 import express from "express";
-import { ACTIONS_AUTH_TOKEN } from "./config.js";
+import { API_AUTH_TOKEN, FRONTEND_ORIGIN } from "./config.js";
 import { initDatabase, pool } from "./db.js";
 import { apiRouter } from "./routes/api.js";
 
 const app = express();
 const port = Number(process.env.PORT) || 4000;
 
-app.use(cors({ origin: true }));
+// Locked to the frontend's own origin, not reflected from whatever Origin
+// header a request sends (`origin: true` used to mean any website could
+// read this API's responses in a visitor's browser) -- see FRONTEND_ORIGIN
+// in config.ts. requireApiAuth (routes/api.ts) is the other half of this;
+// CORS alone doesn't stop a direct, non-browser request.
+app.use(cors({ origin: FRONTEND_ORIGIN }));
 app.use(express.json());
 
 app.get("/health", (_req, res) => {
@@ -31,11 +36,14 @@ app.use(
 
 async function main() {
   await initDatabase();
-  if (!ACTIONS_AUTH_TOKEN) {
-    // Not fatal (unlike mcp-server.ts's MCP_AUTH_TOKEN check) -- the rest
-    // of the app works fine without it, only /api/actions/* 500s.
-    console.warn(
-      "ACTIONS_AUTH_TOKEN is not set -- /api/actions/* (approve/reject proposals) will return 500."
+  if (!API_AUTH_TOKEN) {
+    // Fatal, same philosophy as mcp-server.ts's token check: requireApiAuth
+    // (routes/api.ts) now guards the whole router, not just /api/actions/*,
+    // so an unset token means every request 500s anyway -- failing loudly
+    // at startup is more honest than starting into a server that can't
+    // actually serve anything.
+    throw new Error(
+      "API_AUTH_TOKEN is not set -- refusing to start, every /api/* request would 500. Generate one with `openssl rand -hex 32`."
     );
   }
   app.listen(port, () => {

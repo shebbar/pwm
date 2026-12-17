@@ -1,3 +1,5 @@
+import { assertSafeExternalUrl } from "../url-safety.js";
+
 export class AmfiNavRefreshError extends Error {}
 
 export type AmfiNavRow = { schemeCode: string; nav: number; navDate: string };
@@ -70,6 +72,7 @@ export function parseAmfiNavAll(text: string): AmfiNavRow[] {
  *  to reference/switch to by hand, never auto-tried as a failover by
  *  any fetch code in this app). */
 export async function fetchAmfiNavAll(sourceUri: string): Promise<string> {
+  await assertSafeExternalUrl(sourceUri);
   let response: Response;
   try {
     response = await fetch(sourceUri);

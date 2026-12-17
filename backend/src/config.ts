@@ -41,8 +41,21 @@ export const PENDING_ACTION_TTL_MINUTES = Number(
 );
 
 // Separate secret from the MCP tokens on purpose -- this guards a
-// different trust boundary (the chat UI's own approve/reject calls, made
-// from a browser) rather than an MCP client connection. No default: the
-// approve/reject/list endpoints refuse to work without one set, same
-// philosophy as the MCP tokens.
-export const ACTIONS_AUTH_TOKEN = process.env.ACTIONS_AUTH_TOKEN ?? "";
+// different trust boundary (the browser's own calls into the REST API)
+// rather than an MCP client connection. Applied to the whole /api router
+// (routes/api.ts's requireApiAuth), not just /actions -- it used to be
+// scoped narrower (ACTIONS_AUTH_TOKEN) before a security review found
+// every other route (settings, mf-universe, profiles, holdings, banks,
+// chat, ...) had no auth at all. No default: with CORS now restricted to
+// FRONTEND_ORIGIN below, an unset token would otherwise 500 on literally
+// every request, which is the right failure mode -- loud, not silently
+// open.
+export const API_AUTH_TOKEN = process.env.API_AUTH_TOKEN ?? "";
+
+// Browser CORS is locked to this one origin (the frontend's own), not
+// reflected from whatever Origin header a request happens to send --
+// `origin: true` used to mean literally any website could read responses
+// from this API in a visitor's browser. Default matches the documented
+// local/Docker setup (README: "Dashboard: http://localhost:3000");
+// override if you serve the frontend from somewhere else.
+export const FRONTEND_ORIGIN = process.env.FRONTEND_ORIGIN ?? "http://localhost:3000";

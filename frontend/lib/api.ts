@@ -10,6 +10,23 @@ function apiBase(): string {
   );
 }
 
+/** Drop-in replacement for fetch() -- every call in this file goes through
+ *  this instead, so every /api/* request carries the bearer token
+ *  requireApiAuth (backend routes/api.ts) now checks on the whole router,
+ *  not just /actions. Baked into the JS bundle at build time
+ *  (NEXT_PUBLIC_API_AUTH_TOKEN, see docker-compose.yml/Dockerfile) -- not
+ *  a real secret once shipped to the browser (same caveat this app
+ *  already accepts for MCP's shared secret), just enough that a request
+ *  can't succeed without it. Same signature and return type as fetch()
+ *  itself, so every caller below reads the Response exactly as before --
+ *  nothing else about this file changes. */
+function apiFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const token = process.env.NEXT_PUBLIC_API_AUTH_TOKEN;
+  const headers = new Headers(init.headers);
+  if (token) headers.set("Authorization", `Bearer ${token}`);
+  return fetch(input, { ...init, headers });
+}
+
 export type Settings = {
   inflation_pct: string;
   start_age: number;
@@ -77,7 +94,7 @@ export function corpusDepletionAge(
 }
 
 export async function fetchFullState(): Promise<FullState> {
-  const res = await fetch(`${apiBase()}/api/settings`, { cache: "no-store" });
+  const res = await apiFetch(`${apiBase()}/api/settings`, { cache: "no-store" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   return res.json();
 }
@@ -87,7 +104,7 @@ export async function fetchFullState(): Promise<FullState> {
  *  nominalMonthlySwpAtAge (backend/src/projection.ts). age must be >= the
  *  plan's start_age; the API rejects anything earlier with a clear error. */
 export async function fetchSwpAmountAtAge(age: number): Promise<{ age: number; monthly_swp_lakhs: number }> {
-  const res = await fetch(`${apiBase()}/api/swp-amount?age=${age}`, { cache: "no-store" });
+  const res = await apiFetch(`${apiBase()}/api/swp-amount?age=${age}`, { cache: "no-store" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(typeof err?.error === "string" ? err.error : `API error ${res.status}`);
@@ -139,7 +156,7 @@ export async function streamChatMessage(
   onDelta: (text: string) => void,
   onToolEvent?: (event: ToolEvent) => void
 ): Promise<ChatUsage> {
-  const res = await fetch(`${apiBase()}/api/chat`, {
+  const res = await apiFetch(`${apiBase()}/api/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ message, history }),
@@ -200,7 +217,7 @@ export async function streamMfAgentMessage(
   onDelta: (text: string) => void,
   onToolEvent?: (event: ToolEvent) => void
 ): Promise<ChatUsage> {
-  const res = await fetch(`${apiBase()}/api/mf-chat`, {
+  const res = await apiFetch(`${apiBase()}/api/mf-chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ message }),
@@ -299,22 +316,12 @@ export type FdRateScrapeRate = {
 export type FdRateScrapeBeforeSummary = { rates: FdRateScrapeRate[] };
 export type FdRateScrapeAfterSummary = { rates: FdRateScrapeRate[]; screenshot_data_uri: string };
 
-// Baked into the JS bundle at build time (see docker-compose.yml /
-// frontend/Dockerfile) -- not a real secret once it's shipped to the
-// browser, just enough to stop a blind/automated request from hitting
-// /api/actions/*. See backend/src/routes/api.ts's requireActionsAuth.
-function actionsAuthHeaders(): Record<string, string> {
-  const token = process.env.NEXT_PUBLIC_ACTIONS_TOKEN;
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
-
 export async function fetchPendingActions(
   status?: PendingAction["status"]
 ): Promise<PendingAction[]> {
   const qs = status ? `?status=${encodeURIComponent(status)}` : "";
-  const res = await fetch(`${apiBase()}/api/actions${qs}`, {
+  const res = await apiFetch(`${apiBase()}/api/actions${qs}`, {
     cache: "no-store",
-    headers: actionsAuthHeaders(),
   });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   const data = (await res.json()) as { actions: PendingAction[] };
@@ -326,9 +333,9 @@ async function decideAction(
   decision: "approve" | "reject",
   reason?: string
 ): Promise<PendingAction> {
-  const res = await fetch(`${apiBase()}/api/actions/${id}/${decision}`, {
+  const res = await apiFetch(`${apiBase()}/api/actions/${id}/${decision}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...actionsAuthHeaders() },
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify(reason ? { reason } : {}),
   });
   if (!res.ok) {
@@ -353,7 +360,7 @@ export async function fetchLlmModels(): Promise<{
   models: LlmModel[];
   available_vendors: string[];
 }> {
-  const res = await fetch(`${apiBase()}/api/llm-models`, { cache: "no-store" });
+  const res = await apiFetch(`${apiBase()}/api/llm-models`, { cache: "no-store" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   return res.json();
 }
@@ -364,7 +371,7 @@ export async function addLlmModel(input: {
   vendor: string;
   model_id: string;
 }): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/llm-models`, {
+  const res = await apiFetch(`${apiBase()}/api/llm-models`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
@@ -378,7 +385,7 @@ export async function addLlmModel(input: {
 }
 
 export async function activateLlmModel(id: string): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/llm-models/${encodeURIComponent(id)}/activate`, {
+  const res = await apiFetch(`${apiBase()}/api/llm-models/${encodeURIComponent(id)}/activate`, {
     method: "PUT",
   });
   if (!res.ok) {
@@ -390,7 +397,7 @@ export async function activateLlmModel(id: string): Promise<void> {
 }
 
 export async function activateCriticLlmModel(id: string): Promise<void> {
-  const res = await fetch(
+  const res = await apiFetch(
     `${apiBase()}/api/llm-models/${encodeURIComponent(id)}/activate-critic`,
     { method: "PUT" }
   );
@@ -403,7 +410,7 @@ export async function activateCriticLlmModel(id: string): Promise<void> {
 }
 
 export async function removeLlmModel(id: string): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/llm-models/${encodeURIComponent(id)}`, {
+  const res = await apiFetch(`${apiBase()}/api/llm-models/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
   if (!res.ok) {
@@ -415,7 +422,7 @@ export async function removeLlmModel(id: string): Promise<void> {
 }
 
 export async function saveSettings(body: SavePayload): Promise<FullState> {
-  const res = await fetch(`${apiBase()}/api/settings`, {
+  const res = await apiFetch(`${apiBase()}/api/settings`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -500,7 +507,7 @@ export async function fetchAgentRuns(
     if (value !== undefined && value !== "") params.set(key, String(value));
   }
   const qs = params.toString();
-  const res = await fetch(`${apiBase()}/api/agent-runs${qs ? `?${qs}` : ""}`, { cache: "no-store" });
+  const res = await apiFetch(`${apiBase()}/api/agent-runs${qs ? `?${qs}` : ""}`, { cache: "no-store" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   return res.json();
 }
@@ -508,13 +515,13 @@ export async function fetchAgentRuns(
 export async function fetchAgentRun(
   id: number
 ): Promise<{ run: AgentRunDetail; critiques: AgentRunSummary[] }> {
-  const res = await fetch(`${apiBase()}/api/agent-runs/${id}`, { cache: "no-store" });
+  const res = await apiFetch(`${apiBase()}/api/agent-runs/${id}`, { cache: "no-store" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   return res.json();
 }
 
 export async function fetchAgentRunStats(): Promise<AgentRunStats> {
-  const res = await fetch(`${apiBase()}/api/agent-runs/stats`, { cache: "no-store" });
+  const res = await apiFetch(`${apiBase()}/api/agent-runs/stats`, { cache: "no-store" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   return res.json();
 }
@@ -543,7 +550,7 @@ export type Bank = {
 };
 
 export async function fetchBanks(): Promise<Bank[]> {
-  const res = await fetch(`${apiBase()}/api/banks`, { cache: "no-store" });
+  const res = await apiFetch(`${apiBase()}/api/banks`, { cache: "no-store" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   const data = (await res.json()) as { banks: Bank[] };
   return data.banks;
@@ -555,7 +562,7 @@ export async function addBanks(names: string, type: BankType): Promise<void> {
     .split(",")
     .map((n) => n.trim())
     .filter((n) => n.length > 0);
-  const res = await fetch(`${apiBase()}/api/banks`, {
+  const res = await apiFetch(`${apiBase()}/api/banks`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ names: nameList, type }),
@@ -572,7 +579,7 @@ export async function updateBank(
   type: BankType,
   flexibleFdAvailable: boolean
 ): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/banks/${id}`, {
+  const res = await apiFetch(`${apiBase()}/api/banks/${id}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name, type, flexible_fd_available: flexibleFdAvailable }),
@@ -586,7 +593,7 @@ export async function updateBank(
 }
 
 export async function removeBank(id: number): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/banks/${id}`, { method: "DELETE" });
+  const res = await apiFetch(`${apiBase()}/api/banks/${id}`, { method: "DELETE" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(
@@ -609,7 +616,7 @@ export type FdDataSource = {
 };
 
 export async function fetchFdDataSources(): Promise<FdDataSource[]> {
-  const res = await fetch(`${apiBase()}/api/fd-data-sources`, { cache: "no-store" });
+  const res = await apiFetch(`${apiBase()}/api/fd-data-sources`, { cache: "no-store" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   const data = (await res.json()) as { sources: FdDataSource[] };
   return data.sources;
@@ -623,7 +630,7 @@ export async function addFdDataSource(
   refreshCadenceDays: number,
   maturityTabLabel: string | null
 ): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/fd-data-sources`, {
+  const res = await apiFetch(`${apiBase()}/api/fd-data-sources`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -651,7 +658,7 @@ export async function updateFdDataSource(
   refreshCadenceDays: number,
   maturityTabLabel: string | null
 ): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/fd-data-sources/${id}`, {
+  const res = await apiFetch(`${apiBase()}/api/fd-data-sources/${id}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -671,7 +678,7 @@ export async function updateFdDataSource(
 }
 
 export async function removeFdDataSource(id: number): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/fd-data-sources/${id}`, { method: "DELETE" });
+  const res = await apiFetch(`${apiBase()}/api/fd-data-sources/${id}`, { method: "DELETE" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(
@@ -693,7 +700,7 @@ export type FdRateScrapeResult = {
  *  last_refreshed_date yet. Review via fetchPendingActions +
  *  approveAction/rejectAction. */
 export async function refreshFdDataSource(id: number): Promise<FdRateScrapeResult> {
-  const res = await fetch(`${apiBase()}/api/fd-data-sources/${id}/refresh`, { method: "POST" });
+  const res = await apiFetch(`${apiBase()}/api/fd-data-sources/${id}/refresh`, { method: "POST" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(
@@ -716,7 +723,7 @@ export type FdUniverseRate = {
 };
 
 export async function fetchFdUniverse(): Promise<FdUniverseRate[]> {
-  const res = await fetch(`${apiBase()}/api/fd-universe`, { cache: "no-store" });
+  const res = await apiFetch(`${apiBase()}/api/fd-universe`, { cache: "no-store" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   const data = (await res.json()) as { rates: FdUniverseRate[] };
   return data.rates;
@@ -728,7 +735,7 @@ export async function addFdUniverseRate(
   tenureEndDays: number,
   ratePct: number
 ): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/fd-universe`, {
+  const res = await apiFetch(`${apiBase()}/api/fd-universe`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -752,7 +759,7 @@ export async function updateFdUniverseRate(
   tenureEndDays: number,
   ratePct: number
 ): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/fd-universe/${id}`, {
+  const res = await apiFetch(`${apiBase()}/api/fd-universe/${id}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -770,7 +777,7 @@ export async function updateFdUniverseRate(
 }
 
 export async function removeFdUniverseRate(id: number): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/fd-universe/${id}`, { method: "DELETE" });
+  const res = await apiFetch(`${apiBase()}/api/fd-universe/${id}`, { method: "DELETE" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(
@@ -789,7 +796,7 @@ export type MfDataSource = {
 };
 
 export async function fetchMfDataSource(): Promise<MfDataSource> {
-  const res = await fetch(`${apiBase()}/api/data-sources/mf`, { cache: "no-store" });
+  const res = await apiFetch(`${apiBase()}/api/data-sources/mf`, { cache: "no-store" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   return res.json();
 }
@@ -800,7 +807,7 @@ export async function updateMfDataSource(
   altUri: string | null,
   refreshCadenceDays: number
 ): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/data-sources/mf`, {
+  const res = await apiFetch(`${apiBase()}/api/data-sources/mf`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -819,7 +826,7 @@ export type MfDataSourceRefreshResult = MfDataSource & {
 };
 
 export async function refreshMfDataSource(): Promise<MfDataSourceRefreshResult> {
-  const res = await fetch(`${apiBase()}/api/data-sources/mf/refresh`, { method: "POST" });
+  const res = await apiFetch(`${apiBase()}/api/data-sources/mf/refresh`, { method: "POST" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(
@@ -841,14 +848,14 @@ export type InvestorProfile = {
 };
 
 export async function fetchInvestorProfiles(): Promise<InvestorProfile[]> {
-  const res = await fetch(`${apiBase()}/api/investor-profiles`, { cache: "no-store" });
+  const res = await apiFetch(`${apiBase()}/api/investor-profiles`, { cache: "no-store" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   const data = (await res.json()) as { profiles: InvestorProfile[] };
   return data.profiles;
 }
 
 export async function addInvestorProfile(name: string, gender: InvestorGender): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/investor-profiles`, {
+  const res = await apiFetch(`${apiBase()}/api/investor-profiles`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ name, gender }),
@@ -862,7 +869,7 @@ export async function addInvestorProfile(name: string, gender: InvestorGender): 
 }
 
 export async function removeInvestorProfile(id: number): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/investor-profiles/${id}`, { method: "DELETE" });
+  const res = await apiFetch(`${apiBase()}/api/investor-profiles/${id}`, { method: "DELETE" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(
@@ -879,7 +886,7 @@ export type ProfileBank = {
 };
 
 export async function fetchBanksForProfile(profileId: number): Promise<ProfileBank[]> {
-  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/banks`, {
+  const res = await apiFetch(`${apiBase()}/api/investor-profiles/${profileId}/banks`, {
     cache: "no-store",
   });
   if (!res.ok) throw new Error(`API error ${res.status}`);
@@ -892,7 +899,7 @@ export async function setBanksForProfile(
   preferredBankId: number | null,
   additionalBankIds: number[]
 ): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/banks`, {
+  const res = await apiFetch(`${apiBase()}/api/investor-profiles/${profileId}/banks`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -981,7 +988,7 @@ function extractMfUniverseErrorMessage(err: unknown, fallback: string): string {
 }
 
 export async function fetchMfUniverse(): Promise<MfUniverseFund[]> {
-  const res = await fetch(`${apiBase()}/api/mf-universe`, { cache: "no-store" });
+  const res = await apiFetch(`${apiBase()}/api/mf-universe`, { cache: "no-store" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   const data = (await res.json()) as { funds: MfUniverseFund[] };
   return data.funds;
@@ -992,7 +999,7 @@ export async function fetchMfUniverse(): Promise<MfUniverseFund[]> {
  *  (E7 "Compare Trailing Returns"); it previously existed only on the
  *  backend. */
 export async function fetchMfUniverseCustomReturn(fundId: number, months: number): Promise<number | null> {
-  const res = await fetch(`${apiBase()}/api/mf-universe/${fundId}/custom-return?months=${months}`, {
+  const res = await apiFetch(`${apiBase()}/api/mf-universe/${fundId}/custom-return?months=${months}`, {
     cache: "no-store",
   });
   if (!res.ok) {
@@ -1004,7 +1011,7 @@ export async function fetchMfUniverseCustomReturn(fundId: number, months: number
 }
 
 export async function addMfUniverseFund(input: MfUniverseFundInput): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/mf-universe`, {
+  const res = await apiFetch(`${apiBase()}/api/mf-universe`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
@@ -1016,7 +1023,7 @@ export async function addMfUniverseFund(input: MfUniverseFundInput): Promise<voi
 }
 
 export async function updateMfUniverseFund(id: number, input: MfUniverseFundInput): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/mf-universe/${id}`, {
+  const res = await apiFetch(`${apiBase()}/api/mf-universe/${id}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
@@ -1028,7 +1035,7 @@ export async function updateMfUniverseFund(id: number, input: MfUniverseFundInpu
 }
 
 export async function removeMfUniverseFund(id: number): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/mf-universe/${id}`, { method: "DELETE" });
+  const res = await apiFetch(`${apiBase()}/api/mf-universe/${id}`, { method: "DELETE" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(typeof err?.error === "string" ? err.error : `Delete fund failed (${res.status})`);
@@ -1040,7 +1047,7 @@ export async function removeMfUniverseFund(id: number): Promise<void> {
  *  for why). Safe to call again later (e.g. to fill in days mfapi.in
  *  added since the last pull): additive, not a replace-all. */
 export async function backfillMfUniverseFund(id: number): Promise<{ fetched: number; inserted: number }> {
-  const res = await fetch(`${apiBase()}/api/mf-universe/${id}/backfill`, { method: "POST" });
+  const res = await apiFetch(`${apiBase()}/api/mf-universe/${id}/backfill`, { method: "POST" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(extractMfUniverseErrorMessage(err, `Backfill failed (${res.status})`));
@@ -1054,7 +1061,7 @@ export async function backfillMfUniverseFund(id: number): Promise<{ fetched: num
  *  fund. Fixes a Regular holding's current_value, which used to be
  *  (over)valued off the Direct NAV. */
 export async function backfillMfUniverseRegularFund(id: number): Promise<{ fetched: number; inserted: number }> {
-  const res = await fetch(`${apiBase()}/api/mf-universe/${id}/backfill-regular`, { method: "POST" });
+  const res = await apiFetch(`${apiBase()}/api/mf-universe/${id}/backfill-regular`, { method: "POST" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(extractMfUniverseErrorMessage(err, `Backfill (Regular) failed (${res.status})`));
@@ -1068,7 +1075,7 @@ export async function backfillMfUniverseRegularFund(id: number): Promise<{ fetch
  *  button (unlike backfill, which is deliberately one-fund-at-a-time to
  *  avoid looping N external fetches inside one request). */
 export async function recomputeAllMfReturns(): Promise<number> {
-  const res = await fetch(`${apiBase()}/api/mf-universe/recompute-returns`, { method: "POST" });
+  const res = await apiFetch(`${apiBase()}/api/mf-universe/recompute-returns`, { method: "POST" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(extractMfUniverseErrorMessage(err, `Recompute returns failed (${res.status})`));
@@ -1083,7 +1090,7 @@ export async function recomputeAllMfReturns(): Promise<number> {
 export async function bulkUploadMfUniverse(
   rows: Omit<MfUniverseFundInput, "is_benchmark">[]
 ): Promise<number> {
-  const res = await fetch(`${apiBase()}/api/mf-universe/bulk`, {
+  const res = await apiFetch(`${apiBase()}/api/mf-universe/bulk`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ rows }),
@@ -1136,7 +1143,7 @@ export type MfHoldingInput = {
 };
 
 export async function fetchMfHoldingsForProfile(profileId: number): Promise<MfHolding[]> {
-  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/mf-holdings`, {
+  const res = await apiFetch(`${apiBase()}/api/investor-profiles/${profileId}/mf-holdings`, {
     cache: "no-store",
   });
   if (!res.ok) throw new Error(`API error ${res.status}`);
@@ -1145,7 +1152,7 @@ export async function fetchMfHoldingsForProfile(profileId: number): Promise<MfHo
 }
 
 export async function addMfHolding(profileId: number, input: MfHoldingInput): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/mf-holdings`, {
+  const res = await apiFetch(`${apiBase()}/api/investor-profiles/${profileId}/mf-holdings`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
@@ -1157,7 +1164,7 @@ export async function addMfHolding(profileId: number, input: MfHoldingInput): Pr
 }
 
 export async function updateMfHolding(id: number, input: MfHoldingInput): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/mf-holdings/${id}`, {
+  const res = await apiFetch(`${apiBase()}/api/mf-holdings/${id}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
@@ -1169,7 +1176,7 @@ export async function updateMfHolding(id: number, input: MfHoldingInput): Promis
 }
 
 export async function removeMfHolding(id: number): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/mf-holdings/${id}`, { method: "DELETE" });
+  const res = await apiFetch(`${apiBase()}/api/mf-holdings/${id}`, { method: "DELETE" });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(extractMfUniverseErrorMessage(err, `Delete holding failed (${res.status})`));
@@ -1194,7 +1201,7 @@ export async function bulkUploadMfHoldings(
     underperforming: boolean;
   }[]
 ): Promise<number> {
-  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/mf-holdings/bulk`, {
+  const res = await apiFetch(`${apiBase()}/api/investor-profiles/${profileId}/mf-holdings/bulk`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ rows }),
@@ -1223,7 +1230,7 @@ export type OngoingSip = {
 };
 
 export async function fetchOngoingSipsForProfile(profileId: number): Promise<OngoingSip[]> {
-  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/ongoing-sips`, {
+  const res = await apiFetch(`${apiBase()}/api/investor-profiles/${profileId}/ongoing-sips`, {
     cache: "no-store",
   });
   if (!res.ok) throw new Error(`API error ${res.status}`);
@@ -1259,7 +1266,7 @@ export async function createOngoingSip(
     start_date: startDate,
     ...(unitsBought ? { units_bought: unitsBought } : {}),
   };
-  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/ongoing-sips`, {
+  const res = await apiFetch(`${apiBase()}/api/investor-profiles/${profileId}/ongoing-sips`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -1275,7 +1282,7 @@ export async function recordSipInstallment(
   paymentDate: string,
   unitsBought?: number | null
 ): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/ongoing-sips/${ongoingSipId}/installments`, {
+  const res = await apiFetch(`${apiBase()}/api/ongoing-sips/${ongoingSipId}/installments`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ payment_date: paymentDate, ...(unitsBought ? { units_bought: unitsBought } : {}) }),
@@ -1298,7 +1305,7 @@ export type PortfolioReturnSummary = {
 };
 
 export async function fetchPortfolioReturn(profileId: number): Promise<PortfolioReturnSummary> {
-  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/analysis/portfolio-return`, {
+  const res = await apiFetch(`${apiBase()}/api/investor-profiles/${profileId}/analysis/portfolio-return`, {
     cache: "no-store",
   });
   if (!res.ok) throw new Error(`API error ${res.status}`);
@@ -1316,7 +1323,7 @@ export type CategoryBreakdown = {
 };
 
 export async function fetchCategoryBreakdown(profileId: number): Promise<CategoryBreakdown> {
-  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/analysis/category-breakdown`, {
+  const res = await apiFetch(`${apiBase()}/api/investor-profiles/${profileId}/analysis/category-breakdown`, {
     cache: "no-store",
   });
   if (!res.ok) throw new Error(`API error ${res.status}`);
@@ -1332,7 +1339,7 @@ export type DirectVsRegularSummary = {
 };
 
 export async function fetchDirectVsRegular(profileId: number): Promise<DirectVsRegularSummary> {
-  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/analysis/direct-vs-regular`, {
+  const res = await apiFetch(`${apiBase()}/api/investor-profiles/${profileId}/analysis/direct-vs-regular`, {
     cache: "no-store",
   });
   if (!res.ok) throw new Error(`API error ${res.status}`);
@@ -1359,7 +1366,7 @@ export type BenchmarkComparisonResult = {
 };
 
 export async function fetchBenchmarkComparison(profileId: number): Promise<BenchmarkComparisonResult> {
-  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/analysis/benchmark-comparison`, {
+  const res = await apiFetch(`${apiBase()}/api/investor-profiles/${profileId}/analysis/benchmark-comparison`, {
     cache: "no-store",
   });
   if (!res.ok) throw new Error(`API error ${res.status}`);
@@ -1379,7 +1386,7 @@ export type DurationBand = {
 };
 
 export async function fetchDurationBands(): Promise<DurationBand[]> {
-  const res = await fetch(`${apiBase()}/api/investment-options/duration-bands`, { cache: "no-store" });
+  const res = await apiFetch(`${apiBase()}/api/investment-options/duration-bands`, { cache: "no-store" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   const data = (await res.json()) as { bands: DurationBand[] };
   return data.bands;
@@ -1410,7 +1417,7 @@ export async function fetchRiskAppetiteFigures(
   amountLakhs: number,
   durationMonths: number
 ): Promise<RiskAppetiteFigures> {
-  const res = await fetch(
+  const res = await apiFetch(
     `${apiBase()}/api/investment-options/risk-appetite?amount_lakhs=${amountLakhs}&duration_months=${durationMonths}`,
     { cache: "no-store" }
   );
@@ -1447,7 +1454,7 @@ export async function fetchFdOptions(
   amountLakhs: number,
   bandKey: DurationBandKey
 ): Promise<FdOptionsResult> {
-  const res = await fetch(
+  const res = await apiFetch(
     `${apiBase()}/api/investor-profiles/${profileId}/analysis/fd-comparison?amount_lakhs=${amountLakhs}&band_key=${bandKey}`,
     { cache: "no-store" }
   );
@@ -1470,7 +1477,7 @@ export type MfInvestmentDraft = {
 };
 
 export async function fetchMfInvestmentDraft(profileId: number): Promise<MfInvestmentDraft | null> {
-  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/mf-investment-draft`, {
+  const res = await apiFetch(`${apiBase()}/api/investor-profiles/${profileId}/mf-investment-draft`, {
     cache: "no-store",
   });
   if (!res.ok) throw new Error(`API error ${res.status}`);
@@ -1484,7 +1491,7 @@ export async function fetchMfInvestmentDraft(profileId: number): Promise<MfInves
 export type MfInvestmentDraftListItem = MfInvestmentDraft & { profile_name: string };
 
 export async function fetchMfInvestmentDrafts(): Promise<MfInvestmentDraftListItem[]> {
-  const res = await fetch(`${apiBase()}/api/mf-investment-drafts`, { cache: "no-store" });
+  const res = await apiFetch(`${apiBase()}/api/mf-investment-drafts`, { cache: "no-store" });
   if (!res.ok) throw new Error(`API error ${res.status}`);
   const data = (await res.json()) as { drafts: MfInvestmentDraftListItem[] };
   return data.drafts;
@@ -1499,7 +1506,7 @@ export async function saveMfInvestmentDraft(
     fd_convenience: "own_only" | "open_to_explore" | null;
   }
 ): Promise<void> {
-  const res = await fetch(`${apiBase()}/api/investor-profiles/${profileId}/mf-investment-draft`, {
+  const res = await apiFetch(`${apiBase()}/api/investor-profiles/${profileId}/mf-investment-draft`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(draft),
@@ -1514,7 +1521,7 @@ export async function saveMfInvestmentDraft(
  *  Returns the new critique run (its `reply` is the critique text itself,
  *  ready to render as its own card). */
 export async function fetchSecondOpinion(runId: number): Promise<AgentRunDetail> {
-  const res = await fetch(`${apiBase()}/api/agent-runs/${runId}/second-opinion`, {
+  const res = await apiFetch(`${apiBase()}/api/agent-runs/${runId}/second-opinion`, {
     method: "POST",
   });
   if (!res.ok) {

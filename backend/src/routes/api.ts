@@ -3,7 +3,7 @@ import rateLimit from "express-rate-limit";
 import { z } from "zod";
 import { AgentRunError, runAgent, runCritic, runMfAgent, type ToolCallLog } from "../agent.js";
 import { safeTokenEqual } from "../auth.js";
-import { ACTIONS_AUTH_TOKEN } from "../config.js";
+import { API_AUTH_TOKEN } from "../config.js";
 import {
   analyzeAssetComposition,
   analyzeBenchmarkComparison,
@@ -100,6 +100,7 @@ import {
 } from "../fd-scraper/validate.js";
 import { estimateCostUsd, listVendors } from "../llm/registry.js";
 import { buildProjection, expenseDerivedSwp, nominalMonthlySwpAtAge } from "../projection.js";
+import { assertSafeExternalUrl, UnsafeUrlError } from "../url-safety.js";
 
 const flowSchema = z.object({
   age: z.number().int().min(0).max(120),
@@ -169,6 +170,35 @@ const PENDING_ACTION_STATUSES: PendingActionStatus[] = [
 
 export const apiRouter = Router();
 
+// Separate trust boundary from the MCP tokens: this guards the browser's
+// own calls into the REST API (settings, mf-universe, holdings, profiles,
+// banks, chat, actions, ...) rather than an MCP client connection. The
+// token is baked into the frontend build (NEXT_PUBLIC_API_AUTH_TOKEN) --
+// visible to anyone with devtools on this machine, same practical
+// protection level this app already accepts for MCP's shared secret and
+// for the frontend bundle in general. Combined with locking CORS down to
+// FRONTEND_ORIGIN (index.ts) rather than reflecting any origin, this
+// stops an unrelated website a visitor's browser loads from reading or
+// writing this app's data -- it previously could, since only /actions had
+// any auth at all. Applied to the whole router below (not one sub-path),
+// before any route is registered, so there's no route anyone can add
+// later that accidentally skips it.
+function requireApiAuth(req: Request, res: Response, next: NextFunction) {
+  if (!API_AUTH_TOKEN) {
+    res.status(500).json({ error: "API_AUTH_TOKEN is not configured on the server" });
+    return;
+  }
+  const header = req.header("authorization") ?? "";
+  const [scheme, token] = header.split(" ");
+  if (scheme !== "Bearer" || !token || !safeTokenEqual(token, API_AUTH_TOKEN)) {
+    res.status(401).json({ error: "Unauthorized" });
+    return;
+  }
+  next();
+}
+
+apiRouter.use(requireApiAuth);
+
 // Each request spends LLM credits, so cap it even for a single-user app.
 const chatLimiter = rateLimit({
   windowMs: 60_000,
@@ -176,27 +206,6 @@ const chatLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
 });
-
-// Separate trust boundary from MCP_AUTH_TOKEN: this guards the actual
-// write-triggering step (approve) plus list/reject, called from the
-// browser rather than server-to-server. The token is baked into the
-// frontend build (NEXT_PUBLIC_ACTIONS_TOKEN) -- visible to anyone with
-// devtools on this machine, same practical protection level this app
-// already accepts for MCP's shared secret, just stopping anything that
-// isn't the app's own UI from hitting these endpoints blind.
-function requireActionsAuth(req: Request, res: Response, next: NextFunction) {
-  if (!ACTIONS_AUTH_TOKEN) {
-    res.status(500).json({ error: "ACTIONS_AUTH_TOKEN is not configured on the server" });
-    return;
-  }
-  const header = req.header("authorization") ?? "";
-  const [scheme, token] = header.split(" ");
-  if (scheme !== "Bearer" || !token || !safeTokenEqual(token, ACTIONS_AUTH_TOKEN)) {
-    res.status(401).json({ error: "Unauthorized" });
-    return;
-  }
-  next();
-}
 
 apiRouter.get("/settings", async (_req, res, next) => {
   try {
@@ -658,6 +667,26 @@ const mfDataSourceSchema = z.object({
   refresh_cadence_days: z.number().int().positive().optional().default(1),
 });
 
+// source_uri is later fetched server-side (fd-scraper/fetch-page.ts,
+// mf-scraper/amfi-nav-refresh.ts) -- validating at write time rejects an
+// SSRF payload (localhost, the docker network, a cloud metadata address)
+// immediately with a clear 400, rather than silently storing it and only
+// failing (or succeeding, which would be worse) later at refresh time.
+// That fetch-time check still runs too -- this is belt and suspenders,
+// not a replacement for it.
+async function rejectUnsafeSourceUri(res: Response, sourceUri: string): Promise<boolean> {
+  try {
+    await assertSafeExternalUrl(sourceUri);
+    return false;
+  } catch (err) {
+    if (err instanceof UnsafeUrlError) {
+      res.status(400).json({ error: err.message });
+      return true;
+    }
+    throw err;
+  }
+}
+
 apiRouter.get("/banks", async (_req, res, next) => {
   try {
     res.json({ banks: await listBanks() });
@@ -722,6 +751,7 @@ apiRouter.post("/fd-data-sources", async (req, res) => {
     res.status(400).json({ error: parsed.error.flatten() });
     return;
   }
+  if (await rejectUnsafeSourceUri(res, parsed.data.source_uri)) return;
   try {
     await addFdDataSource(
       parsed.data.bank_id,
@@ -743,6 +773,7 @@ apiRouter.put("/fd-data-sources/:id", async (req, res) => {
     res.status(400).json({ error: parsed.error.flatten() });
     return;
   }
+  if (await rejectUnsafeSourceUri(res, parsed.data.source_uri)) return;
   try {
     await updateFdDataSource(
       Number(req.params.id),
@@ -909,6 +940,7 @@ apiRouter.put("/data-sources/mf", async (req, res) => {
     res.status(400).json({ error: parsed.error.flatten() });
     return;
   }
+  if (await rejectUnsafeSourceUri(res, parsed.data.source_uri)) return;
   try {
     await updateMfDataSource(
       parsed.data.name,
@@ -1609,10 +1641,9 @@ apiRouter.get("/swp-amount", async (req, res) => {
 // Human-in-the-loop approvals: propose_* tools (tools.ts) only ever create
 // a pending_actions row -- nothing is written to the real plan until one
 // of these two endpoints is called. "owner" is a placeholder decided_by --
-// there's no multi-user auth in this app, see ACTIONS_AUTH_TOKEN's comment
-// above for the actual access control.
-apiRouter.use("/actions", requireActionsAuth);
-
+// there's no multi-user auth in this app, see requireApiAuth's comment
+// above for the actual access control (applied to the whole router, not
+// just this sub-path, so no separate .use() needed here anymore).
 apiRouter.get("/actions", async (req, res, next) => {
   const status = typeof req.query.status === "string" ? req.query.status : undefined;
   if (status && !PENDING_ACTION_STATUSES.includes(status as PendingActionStatus)) {
